@@ -44,6 +44,9 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
     private var serverDisconnectRetryCount = 0
     private var currentLanguage = DEFAULT_LOCALE
     private val accumulatedText = StringBuilder()
+    private var latestPartialText = ""
+    private var holdUntilManualFinish = false
+    private var activeGraceMs = POST_SPEECH_GRACE_MS
     private var finalizeRunnable: Runnable? = null
     private var restartRunnable: Runnable? = null
 
@@ -54,11 +57,12 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
         // Speech recognition tuning constants (kept in one place)
         const val DEFAULT_LOCALE = "ar-EG"
         const val FALLBACK_LOCALE = "ar"
-        const val COMPLETE_SILENCE_LENGTH_MILLIS = 3500L
-        const val POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS = 3000L
-        const val MINIMUM_SPEECH_LENGTH_MILLIS = 5000L
-        private const val POST_SPEECH_GRACE_MS = 3500L
-        private const val MAX_SILENCE_RETRIES = 2
+        const val COMPLETE_SILENCE_LENGTH_MILLIS = 4500L
+        const val POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS = 4000L
+        const val MINIMUM_SPEECH_LENGTH_MILLIS = 6000L
+        private const val POST_SPEECH_GRACE_MS = 3800L
+        private const val MAX_SILENCE_RETRIES = 3
+        private const val MAX_PATIENT_SILENCE_RETRIES = 60
         private const val SERVER_DISCONNECTED_RETRY_DELAY_MS = 600L
         private const val ERROR_SERVER_DISCONNECTED = 11
     }
@@ -130,13 +134,28 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
         restartRunnable = null
     }
 
-    private fun scheduleFinalize(activeSessionId: Long, delayMs: Long = POST_SPEECH_GRACE_MS) {
+    private fun buildCombinedTranscript(): String {
+        val acc = accumulatedText.toString().trim()
+        val partial = latestPartialText.trim()
+        return when {
+            acc.isNotEmpty() && partial.isNotEmpty() -> {
+                if (acc.endsWith(partial)) acc else "$acc $partial"
+            }
+            acc.isNotEmpty() -> acc
+            else -> partial
+        }
+    }
+
+    private fun scheduleFinalize(activeSessionId: Long, delayMs: Long = activeGraceMs) {
+        if (holdUntilManualFinish) return
         finalizeRunnable?.let { mainHandler.removeCallbacks(it) }
         val runnable = Runnable {
             if (!isSessionActive || sessionId != activeSessionId) return@Runnable
-            val finalResult = accumulatedText.toString().trim()
+            val finalResult = buildCombinedTranscript()
             isSessionActive = false
             cancelPendingTimers()
+            accumulatedText.clear()
+            latestPartialText = ""
             destroyRecognizer()
             emitEvent("VoiceInputEnd", Arguments.createMap())
             if (finalResult.isNotEmpty()) {
@@ -201,9 +220,11 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
             override fun onError(error: Int) {
                 if (!isSessionActive || sessionId != activeSessionId) return
 
+                val maxSilenceRetries = if (holdUntilManualFinish) MAX_PATIENT_SILENCE_RETRIES else MAX_SILENCE_RETRIES
+
                 // Handle ERROR_SERVER_DISCONNECTED (11): cancel(), destroy(), recreate after ~600ms, retry
                 if (error == ERROR_SERVER_DISCONNECTED) {
-                    if (serverDisconnectRetryCount < MAX_SILENCE_RETRIES) {
+                    if (serverDisconnectRetryCount < maxSilenceRetries) {
                         serverDisconnectRetryCount += 1
                         try { speechRecognizer?.cancel() } catch (_: Exception) {}
                         destroyRecognizer()
@@ -223,10 +244,10 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
                     error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
 
                 if (isRecoverableSilenceError) {
-                    if (silenceRetryCount < MAX_SILENCE_RETRIES) {
+                    if (silenceRetryCount < maxSilenceRetries) {
                         silenceRetryCount += 1
-                        if (accumulatedText.isNotEmpty() && finalizeRunnable == null) {
-                            scheduleFinalize(activeSessionId, POST_SPEECH_GRACE_MS)
+                        if (!holdUntilManualFinish && buildCombinedTranscript().isNotEmpty() && finalizeRunnable == null) {
+                            scheduleFinalize(activeSessionId, activeGraceMs)
                         }
                         scheduleRestartRecognizer(activeSessionId, 260L)
                         return
@@ -234,13 +255,15 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
                 }
 
                 // Retries exhausted or fatal error: keep & emit any text collected so far
-                if (accumulatedText.isNotEmpty()) {
+                if (buildCombinedTranscript().isNotEmpty()) {
+                    holdUntilManualFinish = false
                     scheduleFinalize(activeSessionId, 50L)
                     return
                 }
 
                 isSessionActive = false
                 cancelPendingTimers()
+                latestPartialText = ""
                 destroyRecognizer()
 
                 val message = when (error) {
@@ -263,10 +286,13 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
             override fun onResults(results: Bundle?) {
                 if (!isSessionActive || sessionId != activeSessionId) return
 
+                val maxSilenceRetries = if (holdUntilManualFinish) MAX_PATIENT_SILENCE_RETRIES else MAX_SILENCE_RETRIES
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = matches?.firstOrNull()?.trim() ?: ""
+                latestPartialText = ""
                 if (text.isNotEmpty()) {
                     silenceRetryCount = 0
+                    serverDisconnectRetryCount = 0
                     if (accumulatedText.isNotEmpty()) {
                         accumulatedText.append(' ')
                     }
@@ -278,18 +304,20 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
                     emitEvent("VoiceInputPartial", partialMap)
 
                     // Give the user a grace period to continue speaking before finalizing
-                    scheduleFinalize(activeSessionId, POST_SPEECH_GRACE_MS)
+                    if (!holdUntilManualFinish) {
+                        scheduleFinalize(activeSessionId, activeGraceMs)
+                    }
                     scheduleRestartRecognizer(activeSessionId, 180L)
                 } else if (accumulatedText.isNotEmpty()) {
-                    if (finalizeRunnable == null) {
-                        scheduleFinalize(activeSessionId, POST_SPEECH_GRACE_MS)
+                    if (!holdUntilManualFinish && finalizeRunnable == null) {
+                        scheduleFinalize(activeSessionId, activeGraceMs)
                     }
-                    if (silenceRetryCount < MAX_SILENCE_RETRIES) {
+                    if (silenceRetryCount < maxSilenceRetries) {
                         silenceRetryCount += 1
                         scheduleRestartRecognizer(activeSessionId, 220L)
                     }
                 } else {
-                    if (silenceRetryCount < MAX_SILENCE_RETRIES) {
+                    if (silenceRetryCount < maxSilenceRetries) {
                         silenceRetryCount += 1
                         scheduleRestartRecognizer(activeSessionId, 260L)
                     } else {
@@ -313,14 +341,12 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
                 if (text.isNotEmpty()) {
                     // User is actively speaking — keep session open & reset silence retries
                     silenceRetryCount = 0
+                    serverDisconnectRetryCount = 0
+                    latestPartialText = text
                     finalizeRunnable?.let { mainHandler.removeCallbacks(it) }
                     finalizeRunnable = null
 
-                    val combined = if (accumulatedText.isNotEmpty()) {
-                        "${accumulatedText.toString().trim()} $text"
-                    } else {
-                        text
-                    }
+                    val combined = buildCombinedTranscript()
                     val map = Arguments.createMap().apply {
                         putString("text", combined)
                     }
@@ -355,8 +381,12 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
         recognizer.startListening(intent)
     }
 
-    @ReactMethod
-    fun startListening(languageCode: String, promise: Promise) {
+    private fun startListeningInternal(
+        languageCode: String,
+        manualFinish: Boolean,
+        graceMs: Long,
+        promise: Promise
+    ) {
         UiThreadUtil.runOnUiThread {
             try {
                 if (!SpeechRecognizer.isRecognitionAvailable(reactContext)) {
@@ -373,12 +403,16 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
                 silenceRetryCount = 0
                 serverDisconnectRetryCount = 0
                 accumulatedText.clear()
+                latestPartialText = ""
+                holdUntilManualFinish = manualFinish
+                activeGraceMs = if (graceMs >= 1000L) graceMs else POST_SPEECH_GRACE_MS
                 currentLanguage = if (languageCode.isBlank()) DEFAULT_LOCALE else languageCode
 
                 startRecognizerAttempt(activeSessionId, currentLanguage, emitReadyEvent = true)
                 promise.resolve(true)
             } catch (e: Exception) {
                 isSessionActive = false
+                holdUntilManualFinish = false
                 cancelPendingTimers()
                 promise.reject("START_ERROR", e.message ?: "Failed to start speech recognition")
             }
@@ -386,14 +420,26 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
+    fun startListening(languageCode: String, promise: Promise) {
+        startListeningInternal(languageCode, false, POST_SPEECH_GRACE_MS, promise)
+    }
+
+    @ReactMethod
+    fun startPatientListening(languageCode: String, manualFinish: Boolean, graceMs: Double, promise: Promise) {
+        startListeningInternal(languageCode, manualFinish, graceMs.toLong(), promise)
+    }
+
+    @ReactMethod
     fun finishListening(promise: Promise) {
         UiThreadUtil.runOnUiThread {
             try {
-                val finalResult = accumulatedText.toString().trim()
+                val finalResult = buildCombinedTranscript()
                 isSessionActive = false
+                holdUntilManualFinish = false
                 sessionId += 1
                 cancelPendingTimers()
                 accumulatedText.clear()
+                latestPartialText = ""
                 destroyRecognizer()
                 emitEvent("VoiceInputEnd", Arguments.createMap())
                 if (finalResult.isNotEmpty()) {
@@ -414,9 +460,11 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
         UiThreadUtil.runOnUiThread {
             try {
                 isSessionActive = false
+                holdUntilManualFinish = false
                 sessionId += 1
                 cancelPendingTimers()
                 accumulatedText.clear()
+                latestPartialText = ""
                 destroyRecognizer()
                 promise.resolve(true)
             } catch (e: Exception) {

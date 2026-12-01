@@ -92,6 +92,43 @@ export const startNativeVoiceListening = async (languageCode = VOICE_RECOGNITION
   return await VoiceInputNative.startListening(languageCode);
 };
 
+/**
+ * Starts native SpeechRecognizer in patient conversational mode:
+ * - holdUntilManualFinish = true: keeps mic open across pauses until finishNativeVoiceListening() is called.
+ * - holdUntilManualFinish = false: auto-finalizes after a generous graceMs silence window (default 5000ms).
+ */
+export const startPatientVoiceListening = async (
+  languageCode = VOICE_RECOGNITION_CONFIG.LOCALE_PRIMARY,
+  { holdUntilManualFinish = true, graceMs = 5000 } = {}
+) => {
+  if (Platform.OS !== 'android' || !VoiceInputNative) {
+    throw new Error('Native voice input is only supported on Android builds');
+  }
+
+  const granted = await PermissionsAndroid.request(
+    PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
+    {
+      title: 'صلاحية الميكروفون',
+      message: 'يحتاج تطبيق مصروفي إلى الميكروفون للاستماع إلى أسئلتك الصوتية.',
+      buttonPositive: 'سماح',
+      buttonNegative: 'إلغاء',
+    }
+  );
+
+  if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+    throw new Error('تم رفض صلاحية الميكروفون');
+  }
+
+  if (typeof VoiceInputNative.startPatientListening === 'function') {
+    return await VoiceInputNative.startPatientListening(
+      languageCode,
+      Boolean(holdUntilManualFinish),
+      Number(graceMs) || 5000
+    );
+  }
+  return await VoiceInputNative.startListening(languageCode);
+};
+
 export const stopNativeVoiceListening = async () => {
   if (!VoiceInputNative) return false;
   try {

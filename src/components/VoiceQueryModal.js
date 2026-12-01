@@ -16,7 +16,8 @@ import {
   speakText,
   stopSpeech,
   isVoiceInputAvailable,
-  startNativeVoiceListening,
+  startPatientVoiceListening,
+  finishNativeVoiceListening,
   stopNativeVoiceListening,
   subscribeVoiceEvents,
 } from '../utils/voiceAssistant';
@@ -45,7 +46,23 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   const convStateRef = React.useRef(convState);
   convStateRef.current = convState;
   const [isListening, setIsListening] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const [nativeMicReady, setNativeMicReady] = useState(false);
+  // Patient Mode: keeps mic open across pauses until user taps Send (ON by default)
+  const [patientMode, setPatientMode] = useState(true);
+  // Continuous Conversation Mode: auto-reopens mic after assistant finishes speaking
+  const [continuousMode, setContinuousMode] = useState(false);
+
+  const patientModeRef = React.useRef(patientMode);
+  patientModeRef.current = patientMode;
+  const continuousModeRef = React.useRef(continuousMode);
+  continuousModeRef.current = continuousMode;
+  const visibleRef = React.useRef(visible);
+  visibleRef.current = visible;
+  const autoListenTimerRef = React.useRef(null);
+  const scrollViewRef = React.useRef(null);
+  const handleAskQuestionRef = React.useRef(null);
+  const startMicRef = React.useRef(null);
 
   const { todayTotal, todayCount, yesterdayTotal, yesterdayCount, todayStr, yesterdayStr } =
     todayAndYesterdayTotals || {
@@ -57,6 +74,13 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       yesterdayStr: '',
     };
 
+  const clearAutoListenTimer = () => {
+    if (autoListenTimerRef.current) {
+      clearTimeout(autoListenTimerRef.current);
+      autoListenTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
     let unsub = () => {};
     if (visible) {
@@ -64,6 +88,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       setResponseMsg('');
       setConvState(createConversationState());
       setIsListening(false);
+      setIsSpeaking(false);
       isVoiceInputAvailable().then((avail) => setNativeMicReady(Boolean(avail))).catch(() => setNativeMicReady(false));
       unsub = subscribeVoiceEvents({
         onPartial: (partialText) => {
@@ -73,7 +98,9 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
           setIsListening(false);
           if (finalText) {
             setUserQuery(finalText);
-            handleAskQuestion(finalText);
+            if (typeof handleAskQuestionRef.current === 'function') {
+              handleAskQuestionRef.current(finalText);
+            }
           }
         },
         onError: () => {
@@ -84,30 +111,77 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
         },
       });
     } else {
+      clearAutoListenTimer();
       stopSpeech();
       stopNativeVoiceListening();
       setIsListening(false);
+      setIsSpeaking(false);
     }
     return () => {
+      clearAutoListenTimer();
       unsub();
       stopSpeech();
       stopNativeVoiceListening();
     };
   }, [visible]);
 
-  const handleToggleMic = async () => {
-    if (isListening) {
-      await stopNativeVoiceListening();
-      setIsListening(false);
-      return;
-    }
+  const startMic = async () => {
     try {
+      clearAutoListenTimer();
       stopSpeech();
+      setIsSpeaking(false);
+      setUserQuery('');
       setIsListening(true);
-      await startNativeVoiceListening(isArabic ? 'ar-EG' : 'en-US');
+      await startPatientVoiceListening(isArabic ? 'ar-EG' : 'en-US', {
+        holdUntilManualFinish: patientModeRef.current,
+        graceMs: 5000,
+      });
     } catch {
       setIsListening(false);
     }
+  };
+  startMicRef.current = startMic;
+
+  const handleFinishVoiceAndSend = async () => {
+    clearAutoListenTimer();
+    if (isListening) {
+      setIsListening(false);
+      const collected = await finishNativeVoiceListening();
+      // If VoiceInputResult didn't fire (e.g. only typed text or empty), handle fallback cleanly
+      if (!collected && userQuery.trim()) {
+        handleAskQuestion(userQuery.trim());
+      }
+      return;
+    }
+    if (userQuery.trim()) {
+      handleAskQuestion(userQuery.trim());
+    }
+  };
+
+  const handleCancelVoice = async () => {
+    clearAutoListenTimer();
+    await stopNativeVoiceListening();
+    setIsListening(false);
+    setUserQuery('');
+  };
+
+  const handleStopSpeaking = () => {
+    clearAutoListenTimer();
+    stopSpeech();
+    setIsSpeaking(false);
+  };
+
+  const handleToggleMic = async () => {
+    if (isListening) {
+      // In patient mode, tapping mic again sends what was spoken (or cancels if empty)
+      if (userQuery.trim()) {
+        await handleFinishVoiceAndSend();
+      } else {
+        await handleCancelVoice();
+      }
+      return;
+    }
+    await startMic();
   };
 
   const speakToday = () => {
@@ -122,6 +196,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     const query = (textToAsk !== undefined ? textToAsk : userQuery || '').trim();
     if (!query) return;
 
+    clearAutoListenTimer();
     const result = answerConversationalQuestion(
       query,
       {
@@ -142,8 +217,28 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     setUserQuery('');
     const textOut = isArabic ? result.answerAr : result.answerEn;
     setResponseMsg(textOut);
-    speakText(result.spokenText || textOut, { language });
+    setIsSpeaking(true);
+    speakText(result.spokenText || textOut, {
+      language,
+      onDone: () => {
+        setIsSpeaking(false);
+        if (continuousModeRef.current && visibleRef.current && nativeMicReady) {
+          clearAutoListenTimer();
+          autoListenTimerRef.current = setTimeout(() => {
+            if (continuousModeRef.current && visibleRef.current && typeof startMicRef.current === 'function') {
+              startMicRef.current();
+            }
+          }, 500);
+        }
+      },
+    });
+    setTimeout(() => {
+      try {
+        scrollViewRef.current?.scrollToEnd({ animated: true });
+      } catch {}
+    }, 120);
   };
+  handleAskQuestionRef.current = handleAskQuestion;
 
   return (
     <Modal visible={visible} animationType="slide" transparent={false} onRequestClose={onClose}>
@@ -165,7 +260,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
             <View style={{ width: 36 }} />
           </View>
 
-          <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+          <ScrollView ref={scrollViewRef} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
             {/* Today's Expense Card */}
             <View style={[styles.statCard, { borderColor: '#3B82F6', backgroundColor: '#EFF6FF' }]}>
               <View style={[styles.cardHeader, isArabic && { flexDirection: 'row-reverse' }]}>
@@ -284,6 +379,98 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                 {isArabic ? 'اسأل المساعد صوتياً أو كتابةً:' : 'Ask the Assistant:'}
               </Text>
 
+              {/* Patience & Continuous Conversation Toggles */}
+              {nativeMicReady && (
+                <View style={[styles.modeTogglesRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                  <TouchableOpacity
+                    style={[styles.modeToggleChip, patientMode && styles.modeToggleChipActive]}
+                    onPress={() => setPatientMode((prev) => !prev)}
+                    activeOpacity={0.75}
+                  >
+                    <MaterialCommunityIcons
+                      name={patientMode ? 'timer-sand-complete' : 'timer-outline'}
+                      size={15}
+                      color={patientMode ? '#FFFFFF' : '#334155'}
+                    />
+                    <Text style={[styles.modeToggleText, patientMode && styles.modeToggleTextActive]}>
+                      {isArabic
+                        ? (patientMode ? 'صبر طويل (حتى تضغط إرسال) ✓' : 'إرسال تلقائي (5 ثوانٍ)')
+                        : (patientMode ? 'Patient Mode (Manual Send) ✓' : 'Auto-Send (5s pause)')}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[styles.modeToggleChip, continuousMode && styles.modeToggleChipContinuous]}
+                    onPress={() => setContinuousMode((prev) => !prev)}
+                    activeOpacity={0.75}
+                  >
+                    <MaterialCommunityIcons
+                      name="autorenew"
+                      size={15}
+                      color={continuousMode ? '#FFFFFF' : '#334155'}
+                    />
+                    <Text style={[styles.modeToggleText, continuousMode && styles.modeToggleTextActive]}>
+                      {isArabic
+                        ? (continuousMode ? 'محادثة متصلة ✓' : 'محادثة متصلة')
+                        : (continuousMode ? 'Continuous ✓' : 'Continuous')}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+
+              {/* Active Listening Banner (Patient Mode & 5s Mode) */}
+              {isListening && (
+                <View style={styles.listeningBanner}>
+                  <View style={[styles.listeningHeaderRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                    <MaterialCommunityIcons name="microphone" size={18} color="#DC2626" />
+                    <Text style={[styles.listeningTitle, isArabic && { textAlign: 'right' }]}>
+                      {isArabic
+                        ? (patientMode
+                            ? 'أنا سامعك... خُد راحتك في الكلام واضغط «إرسال» لما تخلص'
+                            : 'أنا سامعك... خُد راحتك (سأرسل بعد 5 ثوانٍ صمت)')
+                        : (patientMode
+                            ? 'Listening... take your time and tap Send when done'
+                            : 'Listening... auto-sending after 5s of silence')}
+                    </Text>
+                  </View>
+                  <View style={[styles.listeningActionsRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                    <TouchableOpacity
+                      style={styles.finishVoiceBtn}
+                      onPress={handleFinishVoiceAndSend}
+                      activeOpacity={0.8}
+                    >
+                      <MaterialCommunityIcons name="send" size={15} color="#FFFFFF" />
+                      <Text style={styles.finishVoiceBtnText}>
+                        {isArabic ? 'إرسال الكلام الآن' : 'Send Now'}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.cancelVoiceBtn}
+                      onPress={handleCancelVoice}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.cancelVoiceBtnText}>
+                        {isArabic ? 'إلغاء' : 'Cancel'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              )}
+
+              {/* Interrupt / Stop Speaking Banner */}
+              {isSpeaking && (
+                <TouchableOpacity
+                  style={[styles.stopSpeakingBtn, isArabic && { flexDirection: 'row-reverse' }]}
+                  onPress={handleStopSpeaking}
+                  activeOpacity={0.8}
+                >
+                  <MaterialCommunityIcons name="volume-off" size={17} color="#B45309" />
+                  <Text style={styles.stopSpeakingText}>
+                    {isArabic ? 'إيقاف الصوت الآن (مقاطعة الرد)' : 'Stop Speaking Now'}
+                  </Text>
+                </TouchableOpacity>
+              )}
+
               {/* Quick Prompt Pills (Phase 1 + Phase 2 Core Financial Questions) */}
               <View style={[styles.pillsRow, { flexWrap: 'wrap' }, isArabic && { flexDirection: 'row-reverse' }]}>
                 {[
@@ -313,7 +500,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                   placeholderTextColor={COLORS.textMuted}
                   value={userQuery}
                   onChangeText={setUserQuery}
-                  onSubmitEditing={() => handleAskQuestion()}
+                  onSubmitEditing={() => handleFinishVoiceAndSend()}
                 />
                 {nativeMicReady && (
                   <TouchableOpacity
@@ -326,7 +513,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                 )}
                 <TouchableOpacity
                   style={[styles.sendBtn, { backgroundColor: COLORS.primaryDark }]}
-                  onPress={() => handleAskQuestion()}
+                  onPress={() => handleFinishVoiceAndSend()}
                   activeOpacity={0.7}
                 >
                   <MaterialCommunityIcons name="send" size={18} color="#FFFFFF" />
@@ -502,6 +689,111 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: COLORS.textPrimary,
     marginBottom: 8,
+  },
+  modeTogglesRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 10,
+  },
+  modeToggleChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+  },
+  modeToggleChipActive: {
+    backgroundColor: '#059669',
+    borderColor: '#047857',
+  },
+  modeToggleChipContinuous: {
+    backgroundColor: '#2563EB',
+    borderColor: '#1D4ED8',
+  },
+  modeToggleText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#334155',
+  },
+  modeToggleTextActive: {
+    color: '#FFFFFF',
+  },
+  listeningBanner: {
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1.5,
+    borderColor: '#FCA5A5',
+    borderRadius: 12,
+    padding: 10,
+    marginBottom: 10,
+    gap: 8,
+  },
+  listeningHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  listeningTitle: {
+    flex: 1,
+    fontSize: 11.5,
+    fontWeight: '800',
+    color: '#991B1B',
+  },
+  listeningActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  finishVoiceBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#059669',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+  },
+  finishVoiceBtnText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  cancelVoiceBtn: {
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#FCA5A5',
+  },
+  cancelVoiceBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#991B1B',
+  },
+  stopSpeakingBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#FEF3C7',
+    borderWidth: 1,
+    borderColor: '#FCD34D',
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    marginBottom: 10,
+  },
+  stopSpeakingText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#92400E',
   },
   pillsRow: {
     flexDirection: 'row',
