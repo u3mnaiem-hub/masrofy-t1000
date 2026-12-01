@@ -9,7 +9,10 @@ import {
   ScrollView,
   NativeModules,
   BackHandler,
+  Linking,
+  ActivityIndicator,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { COLORS, SHADOWS } from '../constants/theme';
@@ -25,8 +28,13 @@ import {
 } from '../utils/voiceAssistant';
 import {
   createConversationState,
-  answerConversationalQuestion,
 } from '../utils/smartFinancialQuery';
+import {
+  GEMINI_API_KEY_STORAGE,
+  GEMINI_ENABLED_STORAGE,
+  testGeminiApiKey,
+  answerHybridQuestion,
+} from '../utils/geminiHybridAssistant';
 
 export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   const {
@@ -54,6 +62,22 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   const [patientMode, setPatientMode] = useState(true);
   // Continuous Conversation Mode: auto-reopens mic after assistant finishes speaking
   const [continuousMode, setContinuousMode] = useState(false);
+
+  // Hybrid Gemini API Mode (optional free API key — 100% offline fallback)
+  const [geminiApiKey, setGeminiApiKey] = useState('');
+  const [geminiDraftKey, setGeminiDraftKey] = useState('');
+  const [geminiEnabled, setGeminiEnabled] = useState(true);
+  const [showGeminiSetup, setShowGeminiSetup] = useState(false);
+  const [showKeyText, setShowKeyText] = useState(false);
+  const [geminiStatusMsg, setGeminiStatusMsg] = useState('');
+  const [isTestingKey, setIsTestingKey] = useState(false);
+  const [isThinking, setIsThinking] = useState(false);
+  const [lastAnswerSource, setLastAnswerSource] = useState('');
+
+  const geminiApiKeyRef = React.useRef(geminiApiKey);
+  geminiApiKeyRef.current = geminiApiKey;
+  const geminiEnabledRef = React.useRef(geminiEnabled);
+  geminiEnabledRef.current = geminiEnabled;
 
   const patientModeRef = React.useRef(patientMode);
   patientModeRef.current = patientMode;
@@ -91,6 +115,20 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       setConvState(createConversationState());
       setIsListening(false);
       setIsSpeaking(false);
+      setIsThinking(false);
+      setLastAnswerSource('');
+      setGeminiStatusMsg('');
+      Promise.all([
+        AsyncStorage.getItem(GEMINI_API_KEY_STORAGE),
+        AsyncStorage.getItem(GEMINI_ENABLED_STORAGE),
+      ])
+        .then(([savedKey, savedEnabled]) => {
+          const k = (savedKey || '').trim();
+          setGeminiApiKey(k);
+          setGeminiDraftKey(k);
+          setGeminiEnabled(savedEnabled === null ? true : savedEnabled === 'true');
+        })
+        .catch(() => {});
       isVoiceInputAvailable().then((avail) => setNativeMicReady(Boolean(avail))).catch(() => setNativeMicReady(false));
       unsub = subscribeVoiceEvents({
         onPartial: (partialText) => {
@@ -194,29 +232,99 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     handleAskQuestion(isArabic ? 'صرفت كام امبارح؟' : 'How much did I spend yesterday?');
   };
 
-  const handleAskQuestion = (textToAsk) => {
+  const handleSaveGeminiKey = async () => {
+    const trimmed = geminiDraftKey.trim();
+    if (!trimmed) {
+      setGeminiStatusMsg(isArabic ? 'من فضلك الصق مفتاح Gemini API أولاً.' : 'Please paste your Gemini API key first.');
+      return;
+    }
+    try {
+      await AsyncStorage.setItem(GEMINI_API_KEY_STORAGE, trimmed);
+      await AsyncStorage.setItem(GEMINI_ENABLED_STORAGE, 'true');
+      setGeminiApiKey(trimmed);
+      setGeminiEnabled(true);
+      setGeminiStatusMsg(isArabic ? 'تم حفظ المفتاح وتفعيل الذكاء الهجين Gemini ✨' : 'Key saved & Gemini Hybrid enabled ✨');
+    } catch {
+      setGeminiStatusMsg(isArabic ? 'تعذّر حفظ المفتاح.' : 'Failed to save key.');
+    }
+  };
+
+  const handleTestGeminiKey = async () => {
+    const candidate = geminiDraftKey.trim() || geminiApiKey.trim();
+    setIsTestingKey(true);
+    setGeminiStatusMsg(isArabic ? 'جاري اختبار المفتاح مع Gemini...' : 'Testing key with Gemini...');
+    const res = await testGeminiApiKey(candidate);
+    setIsTestingKey(false);
+    setGeminiStatusMsg(isArabic ? res.messageAr : res.messageEn);
+    if (res.ok && candidate) {
+      await AsyncStorage.setItem(GEMINI_API_KEY_STORAGE, candidate).catch(() => {});
+      await AsyncStorage.setItem(GEMINI_ENABLED_STORAGE, 'true').catch(() => {});
+      setGeminiApiKey(candidate);
+      setGeminiEnabled(true);
+    }
+  };
+
+  const handleToggleGeminiEnabled = async () => {
+    const next = !geminiEnabled;
+    setGeminiEnabled(next);
+    await AsyncStorage.setItem(GEMINI_ENABLED_STORAGE, next ? 'true' : 'false').catch(() => {});
+    setGeminiStatusMsg(
+      next
+        ? (isArabic ? 'تم تشغيل الذكاء الهجين (Gemini ✨)' : 'Gemini Hybrid turned ON ✨')
+        : (isArabic ? 'تم الإيقاف مؤقتاً — يعمل الآن أوفلاين 100%' : 'Paused — running 100% offline')
+    );
+  };
+
+  const handleClearGeminiKey = async () => {
+    await AsyncStorage.removeItem(GEMINI_API_KEY_STORAGE).catch(() => {});
+    setGeminiApiKey('');
+    setGeminiDraftKey('');
+    setGeminiStatusMsg(isArabic ? 'تم حذف المفتاح — يعمل الآن أوفلاين 100%.' : 'Key removed — running 100% offline.');
+  };
+
+  const isGeminiActive = Boolean(geminiApiKey.trim()) && geminiEnabled;
+
+  const handleAskQuestion = async (textToAsk) => {
     const query = (textToAsk !== undefined ? textToAsk : userQuery || '').trim();
     if (!query) return;
 
     clearAutoListenTimer();
-    const result = answerConversationalQuestion(
-      query,
-      {
-        transactions,
-        archivedMonths,
-        balances,
-        allExpenseCategories,
-        allPaymentMethods,
-        budgetStatus,
-        currency,
-        language,
-      },
-      convStateRef.current
-    );
+    setUserQuery('');
+    const usingGemini = Boolean(geminiApiKeyRef.current.trim()) && geminiEnabledRef.current;
+    if (usingGemini) {
+      setIsThinking(true);
+    }
+
+    let result;
+    try {
+      result = await answerHybridQuestion(
+        query,
+        {
+          transactions,
+          archivedMonths,
+          balances,
+          allExpenseCategories,
+          allPaymentMethods,
+          budgetStatus,
+          todayAndYesterdayTotals,
+          currency,
+          language,
+        },
+        convStateRef.current,
+        {
+          apiKey: geminiApiKeyRef.current,
+          enabled: geminiEnabledRef.current,
+        }
+      );
+    } finally {
+      setIsThinking(false);
+    }
+
+    if (!result) return;
     if (result.nextState) {
       setConvState(result.nextState);
     }
-    setUserQuery('');
+    setLastAnswerSource(result.source || 'local');
     const textOut = isArabic ? result.answerAr : result.answerEn;
     setResponseMsg(textOut);
 
@@ -287,13 +395,123 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                 {isArabic ? 'المساعد المالي T 1000 🎙️' : 'Masrofy T 1000 Assistant 🎙️'}
               </Text>
               <Text style={styles.headerSubtitle}>
-                {isArabic ? 'اسأل بالعامية المصرية عن مصروفاتك وأرصدتك (بدون إنترنت)' : 'Ask naturally about your expenses & balances (100% offline)'}
+                {isGeminiActive
+                  ? (isArabic ? 'وضع Gemini الهجين ✨ + حساب محلي 100%' : 'Gemini Hybrid ✨ + 100% Local Math')
+                  : (isArabic ? 'الوضع الأوفلاين — اضغط Gemini ✨ للذكاء الكامل' : 'Offline Mode — Tap Gemini ✨ for full AI')}
               </Text>
             </View>
-            <View style={{ width: 36 }} />
+            <TouchableOpacity
+              onPress={() => setShowGeminiSetup((prev) => !prev)}
+              style={[styles.geminiHeaderPill, isGeminiActive && styles.geminiHeaderPillActive]}
+              activeOpacity={0.8}
+            >
+              <MaterialCommunityIcons
+                name="creation"
+                size={15}
+                color={isGeminiActive ? '#FFFFFF' : '#4F46E5'}
+              />
+              <Text style={[styles.geminiHeaderPillText, isGeminiActive && { color: '#FFFFFF' }]}>
+                {isGeminiActive ? 'Gemini' : 'Gemini ✨'}
+              </Text>
+            </TouchableOpacity>
           </View>
 
           <ScrollView ref={scrollViewRef} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            {/* Gemini Hybrid Setup Card */}
+            {showGeminiSetup && (
+              <View style={styles.geminiCard}>
+                <View style={[styles.geminiCardHeader, isArabic && { flexDirection: 'row-reverse' }]}>
+                  <MaterialCommunityIcons name="creation" size={20} color="#4F46E5" />
+                  <Text style={[styles.geminiCardTitle, isArabic && { textAlign: 'right' }]}>
+                    {isArabic ? 'إعدادات المسار الهجين (Gemini API المجاني)' : 'Hybrid AI Setup (Free Gemini API)'}
+                  </Text>
+                </View>
+
+                <Text style={[styles.geminiCardDesc, isArabic && { textAlign: 'right' }]}>
+                  {isArabic
+                    ? 'يفهم كلامك بالعامية المصرية بطلاقة مثل Gemini تماماً، بينما كل الحسابات تتم محلياً على جهازك بدقة 100% (وبدون إرسال تفاصيل معاملاتك أو ملاحظاتك). ولو مفيش إنترنت يرجع تلقائياً للأوفلاين.'
+                    : 'Understands free-form speech like Gemini while keeping all calculations 100% local and accurate (never sends transaction notes). Falls back offline automatically.'}
+                </Text>
+
+                <TouchableOpacity
+                  style={styles.getKeyLinkBtn}
+                  onPress={() => Linking.openURL('https://aistudio.google.com/apikey').catch(() => {})}
+                  activeOpacity={0.8}
+                >
+                  <MaterialCommunityIcons name="open-in-new" size={16} color="#1D4ED8" />
+                  <Text style={styles.getKeyLinkText}>
+                    {isArabic ? 'احصل على مفتاح مجاني من Google AI Studio 🔗' : 'Get a Free Key from Google AI Studio 🔗'}
+                  </Text>
+                </TouchableOpacity>
+
+                <View style={[styles.keyInputRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                  <TextInput
+                    style={[styles.keyInput, { textAlign: 'left' }]}
+                    placeholder="AIzaSy..."
+                    placeholderTextColor="#94A3B8"
+                    value={geminiDraftKey}
+                    onChangeText={setGeminiDraftKey}
+                    secureTextEntry={!showKeyText}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                  <TouchableOpacity
+                    style={styles.eyeBtn}
+                    onPress={() => setShowKeyText((p) => !p)}
+                    activeOpacity={0.7}
+                  >
+                    <MaterialCommunityIcons name={showKeyText ? 'eye-off' : 'eye'} size={18} color="#475569" />
+                  </TouchableOpacity>
+                </View>
+
+                <View style={[styles.geminiBtnRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                  <TouchableOpacity style={styles.geminiSaveBtn} onPress={handleSaveGeminiKey} activeOpacity={0.8}>
+                    <Text style={styles.geminiSaveBtnText}>{isArabic ? 'حفظ وتفعيل ✅' : 'Save & Enable ✅'}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.geminiTestBtn}
+                    onPress={handleTestGeminiKey}
+                    disabled={isTestingKey}
+                    activeOpacity={0.8}
+                  >
+                    {isTestingKey ? (
+                      <ActivityIndicator size="small" color="#4F46E5" />
+                    ) : (
+                      <Text style={styles.geminiTestBtnText}>{isArabic ? 'اختبار 🔍' : 'Test 🔍'}</Text>
+                    )}
+                  </TouchableOpacity>
+                </View>
+
+                {Boolean(geminiApiKey.trim()) && (
+                  <View style={[styles.geminiBtnRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                    <TouchableOpacity style={styles.geminiSecondaryBtn} onPress={handleToggleGeminiEnabled} activeOpacity={0.8}>
+                      <Text style={styles.geminiSecondaryBtnText}>
+                        {geminiEnabled
+                          ? (isArabic ? 'إيقاف مؤقت (أوفلاين)' : 'Pause (Offline)')
+                          : (isArabic ? 'تشغيل Gemini ✨' : 'Turn ON Gemini ✨')}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={styles.geminiDeleteBtn} onPress={handleClearGeminiKey} activeOpacity={0.8}>
+                      <Text style={styles.geminiDeleteBtnText}>{isArabic ? 'حذف المفتاح' : 'Remove Key'}</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+
+                {Boolean(geminiStatusMsg) && (
+                  <Text style={[styles.geminiStatusTxt, isArabic && { textAlign: 'right' }]}>{geminiStatusMsg}</Text>
+                )}
+              </View>
+            )}
+
+            {/* Thinking Indicator */}
+            {isThinking && (
+              <View style={[styles.thinkingBanner, isArabic && { flexDirection: 'row-reverse' }]}>
+                <ActivityIndicator size="small" color="#4F46E5" />
+                <Text style={styles.thinkingText}>
+                  {isArabic ? 'جاري الفهم والتحليل بـ Gemini ✨...' : 'Thinking with Gemini ✨...'}
+                </Text>
+              </View>
+            )}
             {/* Today's Expense Card */}
             <View style={[styles.statCard, { borderColor: '#3B82F6', backgroundColor: '#EFF6FF' }]}>
               <View style={[styles.cardHeader, isArabic && { flexDirection: 'row-reverse' }]}>
@@ -893,5 +1111,175 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     color: COLORS.primaryDark,
+  },
+  geminiHeaderPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 12,
+    backgroundColor: '#EEF2FF',
+    borderWidth: 1,
+    borderColor: '#C7D2FE',
+  },
+  geminiHeaderPillActive: {
+    backgroundColor: '#4F46E5',
+    borderColor: '#4338CA',
+  },
+  geminiHeaderPillText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#4F46E5',
+  },
+  geminiCard: {
+    backgroundColor: '#F5F3FF',
+    borderWidth: 1.5,
+    borderColor: '#C4B5FD',
+    borderRadius: 16,
+    padding: 14,
+    gap: 10,
+  },
+  geminiCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  geminiCardTitle: {
+    flex: 1,
+    fontSize: 13.5,
+    fontWeight: '800',
+    color: '#3730A3',
+  },
+  geminiCardDesc: {
+    fontSize: 11.5,
+    lineHeight: 18,
+    color: '#4C1D95',
+    fontWeight: '600',
+  },
+  getKeyLinkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#93C5FD',
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+  },
+  getKeyLinkText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#1D4ED8',
+  },
+  keyInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  keyInput: {
+    flex: 1,
+    height: 42,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    fontSize: 12.5,
+    color: '#0F172A',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+  },
+  eyeBtn: {
+    width: 40,
+    height: 42,
+    borderRadius: 10,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  geminiBtnRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  geminiSaveBtn: {
+    flex: 1,
+    backgroundColor: '#4F46E5',
+    borderRadius: 10,
+    paddingVertical: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  geminiSaveBtnText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  geminiTestBtn: {
+    paddingHorizontal: 16,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#818CF8',
+    borderRadius: 10,
+    paddingVertical: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  geminiTestBtnText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#4F46E5',
+  },
+  geminiSecondaryBtn: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 10,
+    paddingVertical: 8,
+    alignItems: 'center',
+  },
+  geminiSecondaryBtnText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#334155',
+  },
+  geminiDeleteBtn: {
+    paddingHorizontal: 14,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FCA5A5',
+    borderRadius: 10,
+    paddingVertical: 8,
+    alignItems: 'center',
+  },
+  geminiDeleteBtnText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#B91C1C',
+  },
+  geminiStatusTxt: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#3730A3',
+  },
+  thinkingBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: '#EEF2FF',
+    borderWidth: 1,
+    borderColor: '#C7D2FE',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
+  thinkingText: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: '#4338CA',
   },
 });
