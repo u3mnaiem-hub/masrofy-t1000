@@ -7,6 +7,8 @@ import {
   TouchableOpacity,
   TextInput,
   ScrollView,
+  NativeModules,
+  BackHandler,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -217,6 +219,37 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     setUserQuery('');
     const textOut = isArabic ? result.answerAr : result.answerEn;
     setResponseMsg(textOut);
+
+    if (result.action === 'CLOSE_APP') {
+      clearAutoListenTimer();
+      stopNativeVoiceListening();
+      setIsListening(false);
+      setIsSpeaking(true);
+      let closed = false;
+      const closeNow = () => {
+        if (closed) return;
+        closed = true;
+        setIsSpeaking(false);
+        try {
+          if (NativeModules.VoiceInputModule?.finishAndRemoveTask) {
+            NativeModules.VoiceInputModule.finishAndRemoveTask();
+          } else {
+            BackHandler.exitApp();
+          }
+        } catch {
+          try {
+            BackHandler.exitApp();
+          } catch {}
+        }
+      };
+      speakText(result.spokenText || textOut, {
+        language,
+        onDone: closeNow,
+      });
+      setTimeout(closeNow, 1600);
+      return;
+    }
+
     setIsSpeaking(true);
     speakText(result.spokenText || textOut, {
       language,

@@ -468,3 +468,18 @@ test('37. Phase 5 — Peak weekday & Peak month period & Next month forecast (la
   assert.equal(fc.summaryData.forecast, 1200);
   assert.match(fc.answerAr, /تقدير تقريبي/);
 });
+
+test('38. Direct App Control — "تمام اقفل البرنامج" returns CLOSE_APP action even mid-conversation', () => {
+  const direct = answerFinancialQuestion('تمام اقفل البرنامج', phase2Ctx);
+  assert.equal(direct.ok, true);
+  assert.equal(direct.intent, 'CLOSE_APP');
+  assert.equal(direct.action, 'CLOSE_APP');
+
+  let st = createConversationState();
+  const r1 = answerConversationalQuestion('صرفت كام النهارده؟', phase2Ctx, st);
+  st = r1.nextState;
+  const r2 = answerConversationalQuestion('تمام اقفل البرنامج', phase2Ctx, st);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.intent, 'CLOSE_APP');
+  assert.equal(r2.action, 'CLOSE_APP');
+});

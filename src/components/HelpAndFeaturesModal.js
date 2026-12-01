@@ -497,6 +497,7 @@ export const HelpAndFeaturesModal = ({ visible, onClose, initialTab = 'help' }) 
                     '• طب بالكاش بس؟ / استبعد الكريدت.',
                     '• طب أكبر عملية فيهم كانت كام؟',
                     '• وضحلي أكتر / وده مقارنة بإيه؟',
+                    '• تمام اقفل البرنامج.',
                   ].join('\n')}
                 </Text>
               </View>

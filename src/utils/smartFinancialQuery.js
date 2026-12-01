@@ -749,6 +749,25 @@ export const answerFinancialQuestion = (questionText = '', contextData = {}) => 
     };
   }
 
+  // Direct Voice App Control: Close App ("تمام اقفل البرنامج" / "اقفل التطبيق" / "اغلق البرنامج")
+  const normClose = normalizeArabicText(cleanQuery).toLowerCase();
+  if (
+    /^(تمام\s+)?(اقفل|اغلق|قفل|غلق|سكر|اطلع من|اخرج من)\s+(البرنامج|التطبيق|مصروفي|مصروفى|الابليكيشن)$/.test(normClose) ||
+    /(تمام\s+(اقفل|اغلق|قفل)\s+(البرنامج|التطبيق|مصروفي|مصروفى))/.test(normClose) ||
+    /^(ok\s+|okay\s+)?(close|exit|quit)\s+(the\s+)?(app|application|masrofy)$/.test(normClose)
+  ) {
+    const answerAr = 'تمام، مع السلامة! جاري إغلاق التطبيق...';
+    const answerEn = 'Alright, goodbye! Closing the app...';
+    return {
+      ok: true,
+      intent: 'CLOSE_APP',
+      action: 'CLOSE_APP',
+      answerAr,
+      answerEn,
+      spokenText: isArabic ? 'تمام، مع السلامة' : 'Alright, goodbye',
+    };
+  }
+
   const intent = detectFinancialIntent(cleanQuery);
   const dateRange = parseDateRangeFromQuestion(cleanQuery, { balances, archivedMonths, now });
   const categoryFilter = extractCategoryOrKeywordFilter(cleanQuery, allExpenseCategories);
@@ -1919,6 +1938,15 @@ export const answerConversationalQuestion = (
 
     return { ...res, nextState };
   };
+
+  // Direct App Control Command (highest priority — works even mid-conversation)
+  if (
+    /^(تمام\s+)?(اقفل|اغلق|قفل|غلق|سكر|اطلع من|اخرج من)\s+(البرنامج|التطبيق|مصروفي|مصروفى|الابليكيشن)$/.test(norm) ||
+    /(تمام\s+(اقفل|اغلق|قفل)\s+(البرنامج|التطبيق|مصروفي|مصروفى))/.test(norm) ||
+    /^(ok\s+|okay\s+)?(close|exit|quit)\s+(the\s+)?(app|application|masrofy)$/.test(norm)
+  ) {
+    return finalize(answerFinancialQuestion(clean, contextData));
+  }
 
   // 0. Resolve pending clarification (e.g., user answers "البنك العربي" after ambiguity prompt)
   if (state.pendingClarification && state.pendingClarification.originalQuery) {
