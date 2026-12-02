@@ -69,7 +69,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   const [geminiApiKey, setGeminiApiKey] = useState('');
   const [geminiDraftKey, setGeminiDraftKey] = useState('');
   const [geminiEnabled, setGeminiEnabled] = useState(true);
-  const [geminiVoice, setGeminiVoice] = useState('Orus'); // 'Orus' (male), 'Kore' (female), 'device' (offline TTS)
+  const [geminiVoice, setGeminiVoice] = useState('samsung'); // 'samsung' (Samsung TTS default), 'Orus' (Gemini male), 'Kore' (Gemini female), 'device'
   const [showGeminiSetup, setShowGeminiSetup] = useState(false);
   const [showKeyText, setShowKeyText] = useState(false);
   const [geminiStatusMsg, setGeminiStatusMsg] = useState('');
@@ -118,6 +118,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     stopSpeech();
     try {
       NativeModules.VoiceInputModule?.stopPcmAudio?.();
+      NativeModules.VoiceInputModule?.stopSamsungTts?.();
     } catch {}
   };
 
@@ -138,10 +139,25 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       if (typeof onDone === 'function') onDone();
     };
 
+    const canUseSamsung = typeof NativeModules.VoiceInputModule?.speakWithSamsungTts === 'function';
+
+    // 1. Samsung TTS direct mode (default — instant 0-second clear Samsung voice, 100% offline!)
+    if (geminiVoiceRef.current === 'samsung' && canUseSamsung) {
+      try {
+        const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(clean, language, 1.05);
+        if (speechTokenRef.current !== myToken) return;
+        if (spoke) {
+          finish();
+          return;
+        }
+      } catch {}
+    }
+
+    // 2. Gemini Native Human Voice (Orus / Kore)
     const canUseGeminiVoice =
       Boolean(geminiApiKeyRef.current.trim()) &&
       geminiEnabledRef.current &&
-      geminiVoiceRef.current !== 'device' &&
+      (geminiVoiceRef.current === 'Orus' || geminiVoiceRef.current === 'Kore') &&
       typeof NativeModules.VoiceInputModule?.playPcmBase64 === 'function';
 
     if (canUseGeminiVoice) {
@@ -161,6 +177,17 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
           }
         }
       } catch {}
+      // If Gemini TTS rate-limited/timed out, fall back to Samsung TTS first!
+      if (canUseSamsung) {
+        try {
+          const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(clean, language, 1.05);
+          if (speechTokenRef.current !== myToken) return;
+          if (spoke) {
+            finish();
+            return;
+          }
+        } catch {}
+      }
     }
 
     if (speechTokenRef.current !== myToken) return;
@@ -191,7 +218,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
           setGeminiApiKey(k);
           setGeminiDraftKey(k);
           setGeminiEnabled(savedEnabled === null ? true : savedEnabled === 'true');
-          if (savedVoice === 'Orus' || savedVoice === 'Kore' || savedVoice === 'device') {
+          if (savedVoice === 'samsung' || savedVoice === 'Orus' || savedVoice === 'Kore' || savedVoice === 'device') {
             setGeminiVoice(savedVoice);
           }
         })
@@ -546,51 +573,52 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                   </TouchableOpacity>
                 </View>
 
-                {Boolean(geminiApiKey.trim()) && (
-                  <>
-                    <Text style={[styles.geminiStatusTxt, isArabic && { textAlign: 'right' }]}>
-                      {isArabic ? '🎙️ صوت الرد البشري الطبيعي (Gemini TTS):' : '🎙️ Natural Human Voice (Gemini TTS):'}
-                    </Text>
-                    <View style={[styles.geminiBtnRow, isArabic && { flexDirection: 'row-reverse' }]}>
-                      {[
-                        { id: 'Orus', ar: 'راجل طبيعي 🎙️', en: 'Male (Orus)' },
-                        { id: 'Kore', ar: 'ست طبيعي 🎙️', en: 'Female (Kore)' },
-                        { id: 'device', ar: 'صوت الموبايل', en: 'Device' },
-                      ].map((v) => {
-                        const active = geminiVoice === v.id;
-                        return (
-                          <TouchableOpacity
-                            key={v.id}
-                            style={[
-                              styles.geminiSecondaryBtn,
-                              active && { backgroundColor: '#4F46E5', borderColor: '#4338CA' },
-                            ]}
-                            onPress={() => {
-                              setGeminiVoice(v.id);
-                              AsyncStorage.setItem(GEMINI_VOICE_STORAGE, v.id).catch(() => {});
-                            }}
-                            activeOpacity={0.8}
-                          >
-                            <Text style={[styles.geminiSecondaryBtnText, active && { color: '#FFFFFF' }]}>
-                              {isArabic ? v.ar : v.en}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
-                    <View style={[styles.geminiBtnRow, isArabic && { flexDirection: 'row-reverse' }]}>
-                      <TouchableOpacity style={styles.geminiSecondaryBtn} onPress={handleToggleGeminiEnabled} activeOpacity={0.8}>
-                        <Text style={styles.geminiSecondaryBtnText}>
-                          {geminiEnabled
-                            ? (isArabic ? 'إيقاف مؤقت (أوفلاين)' : 'Pause (Offline)')
-                            : (isArabic ? 'تشغيل Gemini ✨' : 'Turn ON Gemini ✨')}
+                <Text style={[styles.geminiStatusTxt, isArabic && { textAlign: 'right' }]}>
+                  {isArabic ? '🎙️ اختيار صوت الرد (Samsung TTS سريع وفوري):' : '🎙️ Choose Reply Voice (Samsung TTS Instant):'}
+                </Text>
+                <View style={[styles.geminiBtnRow, { flexWrap: 'wrap' }, isArabic && { flexDirection: 'row-reverse' }]}>
+                  {[
+                    { id: 'samsung', ar: 'Samsung TTS ⚡', en: 'Samsung TTS ⚡' },
+                    { id: 'Orus', ar: 'Gemini راجل', en: 'Gemini Male' },
+                    { id: 'Kore', ar: 'Gemini ست', en: 'Gemini Female' },
+                    { id: 'device', ar: 'افتراضي الموبايل', en: 'Device Default' },
+                  ].map((v) => {
+                    const active = geminiVoice === v.id;
+                    return (
+                      <TouchableOpacity
+                        key={v.id}
+                        style={[
+                          styles.geminiSecondaryBtn,
+                          { flex: 0, paddingHorizontal: 10 },
+                          active && { backgroundColor: '#4F46E5', borderColor: '#4338CA' },
+                        ]}
+                        onPress={() => {
+                          setGeminiVoice(v.id);
+                          AsyncStorage.setItem(GEMINI_VOICE_STORAGE, v.id).catch(() => {});
+                        }}
+                        activeOpacity={0.8}
+                      >
+                        <Text style={[styles.geminiSecondaryBtnText, active && { color: '#FFFFFF' }]}>
+                          {isArabic ? v.ar : v.en}
                         </Text>
                       </TouchableOpacity>
-                      <TouchableOpacity style={styles.geminiDeleteBtn} onPress={handleClearGeminiKey} activeOpacity={0.8}>
-                        <Text style={styles.geminiDeleteBtnText}>{isArabic ? 'حذف المفتاح' : 'Remove Key'}</Text>
-                      </TouchableOpacity>
-                    </View>
-                  </>
+                    );
+                  })}
+                </View>
+
+                {Boolean(geminiApiKey.trim()) && (
+                  <View style={[styles.geminiBtnRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                    <TouchableOpacity style={styles.geminiSecondaryBtn} onPress={handleToggleGeminiEnabled} activeOpacity={0.8}>
+                      <Text style={styles.geminiSecondaryBtnText}>
+                        {geminiEnabled
+                          ? (isArabic ? 'إيقاف مؤقت (أوفلاين)' : 'Pause (Offline)')
+                          : (isArabic ? 'تشغيل Gemini ✨' : 'Turn ON Gemini ✨')}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={styles.geminiDeleteBtn} onPress={handleClearGeminiKey} activeOpacity={0.8}>
+                      <Text style={styles.geminiDeleteBtnText}>{isArabic ? 'حذف المفتاح' : 'Remove Key'}</Text>
+                    </TouchableOpacity>
+                  </View>
                 )}
 
                 {Boolean(geminiStatusMsg) && (

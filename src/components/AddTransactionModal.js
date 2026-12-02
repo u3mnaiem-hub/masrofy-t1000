@@ -508,7 +508,7 @@ export const AddTransactionModal = ({
     }) || null;
   };
 
-  const geminiCredsRef = useRef({ apiKey: '', enabled: true, voiceName: 'Orus' });
+  const geminiCredsRef = useRef({ apiKey: '', enabled: true, voiceName: 'samsung' });
   const entrySpeechSeqRef = useRef(0);
 
   useEffect(() => {
@@ -522,7 +522,7 @@ export const AddTransactionModal = ({
           geminiCredsRef.current = {
             apiKey: (k || '').trim(),
             enabled: en === null ? true : en === 'true',
-            voiceName: v === 'Kore' || v === 'device' ? v : 'Orus',
+            voiceName: v === 'Orus' || v === 'Kore' || v === 'device' || v === 'samsung' ? v : 'samsung',
           };
         })
         .catch(() => {});
@@ -530,6 +530,7 @@ export const AddTransactionModal = ({
       entrySpeechSeqRef.current += 1;
       try {
         NativeModules.VoiceInputModule?.stopPcmAudio?.();
+        NativeModules.VoiceInputModule?.stopSamsungTts?.();
       } catch {}
     }
   }, [visible]);
@@ -545,13 +546,29 @@ export const AddTransactionModal = ({
     stopSpeech();
     try {
       NativeModules.VoiceInputModule?.stopPcmAudio?.();
+      NativeModules.VoiceInputModule?.stopSamsungTts?.();
     } catch {}
 
     const creds = geminiCredsRef.current;
+    const canUseSamsung = typeof NativeModules.VoiceInputModule?.speakWithSamsungTts === 'function';
+
+    // 1. Samsung TTS direct mode (instant 0-second natural Samsung voice)
+    if (creds.voiceName === 'samsung' && canUseSamsung) {
+      try {
+        const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(clean, isArabic ? 'ar' : 'en', 1.05);
+        if (entrySpeechSeqRef.current !== mySeq) return;
+        if (spoke) {
+          if (typeof onDone === 'function') onDone();
+          return;
+        }
+      } catch {}
+    }
+
+    // 2. Gemini Native Human Voice (Orus / Kore)
     const canUseHumanVoice =
       Boolean(creds.apiKey) &&
       creds.enabled &&
-      creds.voiceName !== 'device' &&
+      (creds.voiceName === 'Orus' || creds.voiceName === 'Kore') &&
       typeof NativeModules.VoiceInputModule?.playPcmBase64 === 'function';
 
     if (canUseHumanVoice) {
@@ -571,6 +588,17 @@ export const AddTransactionModal = ({
           }
         }
       } catch {}
+      // If Gemini TTS failed/rate-limited, prefer Samsung TTS over Google TTS
+      if (canUseSamsung) {
+        try {
+          const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(clean, isArabic ? 'ar' : 'en', 1.05);
+          if (entrySpeechSeqRef.current !== mySeq) return;
+          if (spoke) {
+            if (typeof onDone === 'function') onDone();
+            return;
+          }
+        } catch {}
+      }
     }
 
     if (entrySpeechSeqRef.current !== mySeq) return;

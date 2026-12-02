@@ -20,6 +20,8 @@ import android.provider.MediaStore
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import androidx.core.content.FileProvider
 import com.facebook.react.bridge.ActivityEventListener
@@ -32,6 +34,8 @@ import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.UiThreadUtil
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import java.io.File
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -44,6 +48,11 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
     private val audioLock = Any()
     private var activeAudioTrack: AudioTrack? = null
     private val audioPlaybackSeq = AtomicLong(0L)
+    private var samsungTts: TextToSpeech? = null
+    private var samsungTtsReady = false
+    private var samsungTtsInitFailed = false
+    private var activeSamsungPromise: Promise? = null
+    private var activeSamsungUtteranceId: String? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isSessionActive = false
@@ -808,6 +817,137 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
         }.start()
     }
 
+    private fun settleActiveSamsungPromise(value: Boolean) {
+        val p = activeSamsungPromise
+        activeSamsungPromise = null
+        activeSamsungUtteranceId = null
+        if (p != null) {
+            try { p.resolve(value) } catch (_: Exception) {}
+        }
+    }
+
+    private fun stopSamsungTtsInternal() {
+        try {
+            samsungTts?.stop()
+        } catch (_: Exception) {}
+        settleActiveSamsungPromise(true)
+    }
+
+    @ReactMethod
+    fun stopSamsungTts(promise: Promise) {
+        UiThreadUtil.runOnUiThread {
+            stopSamsungTtsInternal()
+            promise.resolve(true)
+        }
+    }
+
+    private fun dispatchSamsungSpeak(tts: TextToSpeech, text: String, languageCode: String, rate: Float, promise: Promise) {
+        try {
+            stopSamsungTtsInternal()
+            val locale = if (languageCode.startsWith("en", ignoreCase = true)) {
+                Locale.US
+            } else {
+                Locale("ar", "EG")
+            }
+            var langRes = tts.setLanguage(locale)
+            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                langRes = tts.setLanguage(if (languageCode.startsWith("en", ignoreCase = true)) Locale.ENGLISH else Locale("ar"))
+            }
+            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                promise.resolve(false)
+                return
+            }
+
+            tts.setSpeechRate(rate.coerceIn(0.6f, 2.0f))
+            tts.setPitch(1.0f)
+
+            val uttId = "smt_${UUID.randomUUID()}"
+            activeSamsungPromise = promise
+            activeSamsungUtteranceId = uttId
+
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    UiThreadUtil.runOnUiThread {
+                        if (activeSamsungUtteranceId == utteranceId) {
+                            settleActiveSamsungPromise(true)
+                        }
+                    }
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    UiThreadUtil.runOnUiThread {
+                        if (activeSamsungUtteranceId == utteranceId) {
+                            settleActiveSamsungPromise(false)
+                        }
+                    }
+                }
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    UiThreadUtil.runOnUiThread {
+                        if (activeSamsungUtteranceId == utteranceId) {
+                            settleActiveSamsungPromise(false)
+                        }
+                    }
+                }
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    UiThreadUtil.runOnUiThread {
+                        if (activeSamsungUtteranceId == utteranceId) {
+                            settleActiveSamsungPromise(true)
+                        }
+                    }
+                }
+            })
+
+            val params = Bundle()
+            val status = tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, uttId)
+            if (status != TextToSpeech.SUCCESS) {
+                settleActiveSamsungPromise(false)
+            }
+        } catch (_: Exception) {
+            settleActiveSamsungPromise(false)
+        }
+    }
+
+    @ReactMethod
+    fun speakWithSamsungTts(text: String, languageCode: String, rateDouble: Double, promise: Promise) {
+        UiThreadUtil.runOnUiThread {
+            try {
+                if (text.isBlank() || samsungTtsInitFailed) {
+                    promise.resolve(false)
+                    return@runOnUiThread
+                }
+                val rate = if (rateDouble > 0.0) rateDouble.toFloat() else 1.05f
+                val existing = samsungTts
+                if (existing != null && samsungTtsReady) {
+                    dispatchSamsungSpeak(existing, text, languageCode, rate, promise)
+                    return@runOnUiThread
+                }
+
+                // Initialize Samsung TTS engine explicitly ("com.samsung.SMT")
+                var initTts: TextToSpeech? = null
+                initTts = TextToSpeech(reactContext, { status ->
+                    UiThreadUtil.runOnUiThread {
+                        val engine = initTts
+                        if (status == TextToSpeech.SUCCESS && engine != null) {
+                            samsungTts = engine
+                            samsungTtsReady = true
+                            samsungTtsInitFailed = false
+                            dispatchSamsungSpeak(engine, text, languageCode, rate, promise)
+                        } else {
+                            samsungTtsReady = false
+                            samsungTtsInitFailed = true
+                            try { engine?.shutdown() } catch (_: Exception) {}
+                            promise.resolve(false)
+                        }
+                    }
+                }, "com.samsung.SMT")
+            } catch (_: Exception) {
+                samsungTtsInitFailed = true
+                promise.resolve(false)
+            }
+        }
+    }
+
     @ReactMethod
     fun finishAndRemoveTask() {
         UiThreadUtil.runOnUiThread {
@@ -847,6 +987,10 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
             sessionId += 1
             cancelPendingTimers()
             destroyRecognizer()
+            stopSamsungTtsInternal()
+            try { samsungTts?.shutdown() } catch (_: Exception) {}
+            samsungTts = null
+            samsungTtsReady = false
         }
     }
 }
