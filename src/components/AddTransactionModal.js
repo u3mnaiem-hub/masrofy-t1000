@@ -47,6 +47,7 @@ import {
   GEMINI_VOICE_STORAGE,
   parseExpenseWithGemini,
   synthesizeGeminiHumanVoice,
+  describeGeminiFailure,
 } from '../utils/geminiHybridAssistant';
 
 export const AddTransactionModal = ({
@@ -531,6 +532,7 @@ export const AddTransactionModal = ({
       try {
         NativeModules.VoiceInputModule?.stopPcmAudio?.();
         NativeModules.VoiceInputModule?.stopSamsungTts?.();
+        NativeModules.VoiceInputModule?.stopGoogleTts?.();
       } catch {}
     }
   }, [visible]);
@@ -547,17 +549,31 @@ export const AddTransactionModal = ({
     try {
       NativeModules.VoiceInputModule?.stopPcmAudio?.();
       NativeModules.VoiceInputModule?.stopSamsungTts?.();
+      NativeModules.VoiceInputModule?.stopGoogleTts?.();
     } catch {}
 
     const creds = geminiCredsRef.current;
     const canUseSamsung = typeof NativeModules.VoiceInputModule?.speakWithSamsungTts === 'function';
+    const canUseGoogle = typeof NativeModules.VoiceInputModule?.speakWithGoogleTts === 'function';
 
-    const formatReasonAr = (reason) => {
-      const r = String(reason || '');
-      if (r.includes('429')) return 'وصول الحد المجاني المؤقت (429)';
-      if (r.includes('Abort') || r.includes('TIMEOUT')) return 'انتهاء مهلة الانتظار';
-      if (r.includes('400')) return 'رفض الطلب من السيرفر';
-      return r || 'تعذّر الاتصال';
+    const speakViaGoogleOrExpo = async (spokenStr) => {
+      if (canUseGoogle) {
+        try {
+          const okGoogle = await NativeModules.VoiceInputModule.speakWithGoogleTts(
+            spokenStr,
+            isArabic ? 'ar' : 'en',
+            true,
+            1.1
+          );
+          if (entrySpeechSeqRef.current !== mySeq) return;
+          if (okGoogle) {
+            if (typeof onDone === 'function') onDone();
+            return;
+          }
+        } catch {}
+      }
+      if (entrySpeechSeqRef.current !== mySeq) return;
+      speakText(spokenStr, { language: isArabic ? 'ar' : 'en', onDone });
     };
 
     // 1. Samsung TTS direct mode (instant 0-second natural Samsung voice)
@@ -571,11 +587,10 @@ export const AddTransactionModal = ({
         }
       } catch {}
       const notice = isArabic
-        ? 'تنبيه: تعذّر صوت سامسونج، فحولت للصوت الافتراضي. '
-        : 'Notice: Samsung TTS unavailable, switching to default voice. ';
+        ? 'تنبيه: حولت من صوت سامسونج إلى صوت جوجل بسبب تعذّر محرك سامسونج. '
+        : 'Notice: Samsung TTS unavailable, switched to Google TTS. ';
       setVoiceLiveStatus(`⚠️ ${notice.trim()}`);
-      if (entrySpeechSeqRef.current !== mySeq) return;
-      speakText(notice + clean, { language: isArabic ? 'ar' : 'en', onDone });
+      await speakViaGoogleOrExpo(notice + clean);
       return;
     }
 
@@ -609,12 +624,12 @@ export const AddTransactionModal = ({
         ttsFailReason = String(e?.message || 'ERROR');
       }
 
-      const reasonAr = formatReasonAr(ttsFailReason);
-      // Announce aloud why we switched from Gemini voice to Samsung TTS / Default!
+      const reasonDesc = describeGeminiFailure(ttsFailReason, isArabic);
+      // Announce aloud why we switched from Gemini voice to Samsung TTS / Google TTS!
       if (canUseSamsung) {
         const noticeSam = isArabic
-          ? `تنبيه: حولت من صوت جيميني إلى صوت سامسونج بسبب ${reasonAr}. `
-          : `Notice: switched from Gemini voice to Samsung TTS due to ${ttsFailReason}. `;
+          ? `تنبيه: حولت من صوت جيميني إلى صوت سامسونج بسبب ${reasonDesc}. `
+          : `Notice: switched from Gemini voice to Samsung TTS due to ${reasonDesc}. `;
         setVoiceLiveStatus(`⚠️ ${noticeSam.trim()}`);
         try {
           const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(noticeSam + clean, isArabic ? 'ar' : 'en', 1.05);
@@ -627,19 +642,15 @@ export const AddTransactionModal = ({
       }
 
       const noticeDef = isArabic
-        ? `تنبيه: حولت من صوت جيميني إلى الصوت الافتراضي بسبب ${reasonAr}. `
-        : `Notice: switched from Gemini voice to default voice due to ${ttsFailReason}. `;
+        ? `تنبيه: حولت من صوت جيميني إلى صوت جوجل بسبب ${reasonDesc}. `
+        : `Notice: switched from Gemini voice to Google TTS due to ${reasonDesc}. `;
       setVoiceLiveStatus(`⚠️ ${noticeDef.trim()}`);
-      if (entrySpeechSeqRef.current !== mySeq) return;
-      speakText(noticeDef + clean, { language: isArabic ? 'ar' : 'en', onDone });
+      await speakViaGoogleOrExpo(noticeDef + clean);
       return;
     }
 
-    if (entrySpeechSeqRef.current !== mySeq) return;
-    speakText(clean, {
-      language: isArabic ? 'ar' : 'en',
-      onDone,
-    });
+    // 3. Google TTS (Male) direct mode (#4 option — 'device')
+    await speakViaGoogleOrExpo(clean);
   };
 
   const speakSmartAndListen = (prompt, fallbackDelayMs = 6500) => {

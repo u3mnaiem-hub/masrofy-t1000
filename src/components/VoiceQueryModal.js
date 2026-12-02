@@ -11,6 +11,8 @@ import {
   BackHandler,
   Linking,
   ActivityIndicator,
+  Animated,
+  Switch,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -33,10 +35,48 @@ import {
   GEMINI_API_KEY_STORAGE,
   GEMINI_ENABLED_STORAGE,
   GEMINI_VOICE_STORAGE,
+  GEMINI_SAVER_STORAGE,
   testGeminiApiKey,
   answerHybridQuestion,
   synthesizeGeminiHumanVoice,
+  setGeminiStatusListener,
+  describeGeminiFailure,
+  runGeminiDiagnostics,
+  getGeminiUsage,
+  resetGeminiCooldowns,
 } from '../utils/geminiHybridAssistant';
+
+// Indeterminate progress bar shown while Gemini (text or voice) is working
+const IndeterminateBar = ({ active }) => {
+  const anim = React.useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (!active) {
+      anim.setValue(0);
+      return undefined;
+    }
+    const loop = Animated.loop(
+      Animated.timing(anim, { toValue: 1, duration: 1100, useNativeDriver: true })
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [active, anim]);
+  const translateX = anim.interpolate({ inputRange: [0, 1], outputRange: [-140, 420] });
+  return (
+    <View style={{ height: 5, backgroundColor: '#E0E7FF', borderRadius: 3, overflow: 'hidden' }}>
+      {active && (
+        <Animated.View
+          style={{
+            width: 140,
+            height: 5,
+            borderRadius: 3,
+            backgroundColor: '#4F46E5',
+            transform: [{ translateX }],
+          }}
+        />
+      )}
+    </View>
+  );
+};
 
 export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   const {
@@ -77,6 +117,19 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   const [isThinking, setIsThinking] = useState(false);
   const [lastAnswerSource, setLastAnswerSource] = useState('');
   const [micErrorMsg, setMicErrorMsg] = useState('');
+
+  // Quota saver (default ON): known questions are answered locally (0 Gemini quota, instant)
+  const [saverMode, setSaverMode] = useState(true);
+  const saverModeRef = React.useRef(true);
+  saverModeRef.current = saverMode;
+
+  // Live Gemini status (progress bar + log) and full diagnostics
+  const [liveStatus, setLiveStatus] = useState({ text: '', busy: false, level: 'info' });
+  const [statusLog, setStatusLog] = useState([]);
+  const [diagLines, setDiagLines] = useState([]);
+  const [isDiagRunning, setIsDiagRunning] = useState(false);
+  const isArabicRef = React.useRef(isArabic);
+  isArabicRef.current = isArabic;
 
   const geminiApiKeyRef = React.useRef(geminiApiKey);
   geminiApiKeyRef.current = geminiApiKey;
@@ -120,6 +173,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     try {
       NativeModules.VoiceInputModule?.stopPcmAudio?.();
       NativeModules.VoiceInputModule?.stopSamsungTts?.();
+      NativeModules.VoiceInputModule?.stopGoogleTts?.();
     } catch {}
   };
 
@@ -141,15 +195,23 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     };
 
     const canUseSamsung = typeof NativeModules.VoiceInputModule?.speakWithSamsungTts === 'function';
+    const canUseGoogle = typeof NativeModules.VoiceInputModule?.speakWithGoogleTts === 'function';
 
-    const formatFallbackReasonAr = (reason) => {
-      const r = String(reason || '');
-      if (r.includes('429')) return 'وصول الحد المجاني المؤقت (429)';
-      if (r.includes('INVALID_API_KEY') || r.includes('401') || r.includes('403')) return 'مشكلة في مفتاح جيميني';
-      if (r.includes('Abort') || r.includes('TIMEOUT')) return 'انتهاء مهلة الانتظار';
-      if (r.includes('400')) return 'رفض الطلب من السيرفر (400)';
-      if (r.includes('Network') || r.includes('OFFLINE')) return 'انقطاع الإنترنت';
-      return r || 'تعذّر الاتصال';
+    const formatFallbackReasonAr = (reason) => describeGeminiFailure(reason, isArabic);
+
+    const speakViaGoogleOrExpo = async (spokenStr) => {
+      if (canUseGoogle) {
+        try {
+          const okGoogle = await NativeModules.VoiceInputModule.speakWithGoogleTts(spokenStr, language, true, 1.1);
+          if (speechTokenRef.current !== myToken) return;
+          if (okGoogle) {
+            finish();
+            return;
+          }
+        } catch {}
+      }
+      if (speechTokenRef.current !== myToken) return;
+      speakText(spokenStr, { language, onDone: finish });
     };
 
     // 1. Samsung TTS direct mode (default — instant 0-second clear Samsung voice, 100% offline!)
@@ -163,11 +225,10 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
         }
       } catch {}
       const notice = isArabic
-        ? 'تنبيه: تعذّر تشغيل صوت سامسونج، فحولت للصوت الافتراضي. '
-        : 'Notice: Samsung TTS unavailable, switching to default voice. ';
+        ? 'تنبيه: حولت من صوت سامسونج إلى صوت جوجل بسبب تعذّر محرك سامسونج. '
+        : 'Notice: Samsung TTS unavailable, switched to Google TTS. ';
       setMicErrorMsg(notice.trim());
-      if (speechTokenRef.current !== myToken) return;
-      speakText(notice + clean, { language, onDone: finish });
+      await speakViaGoogleOrExpo(notice + clean);
       return;
     }
 
@@ -202,12 +263,12 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
         ttsFailReason = String(e?.message || 'ERROR');
       }
 
-      const reasonAr = formatFallbackReasonAr(ttsFailReason);
-      // Fall back to Samsung TTS first and ANNOUNCE aloud why we switched!
+      const reasonDesc = formatFallbackReasonAr(ttsFailReason);
+      // Fall back to Google TTS Male first or Samsung TTS and ANNOUNCE aloud why we switched!
       if (canUseSamsung) {
         const noticeSam = isArabic
-          ? `تنبيه: حولت من صوت جيميني إلى صوت سامسونج بسبب ${reasonAr}. `
-          : `Notice: switched from Gemini voice to Samsung TTS due to ${ttsFailReason}. `;
+          ? `تنبيه: حولت من صوت جيميني إلى صوت سامسونج بسبب ${reasonDesc}. `
+          : `Notice: switched from Gemini voice to Samsung TTS due to ${reasonDesc}. `;
         setMicErrorMsg(noticeSam.trim());
         try {
           const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(noticeSam + clean, language, 1.05);
@@ -220,19 +281,15 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       }
 
       const noticeDef = isArabic
-        ? `تنبيه: حولت من صوت جيميني إلى الصوت الافتراضي بسبب ${reasonAr}. `
-        : `Notice: switched from Gemini voice to default voice due to ${ttsFailReason}. `;
+        ? `تنبيه: حولت من صوت جيميني إلى صوت جوجل بسبب ${reasonDesc}. `
+        : `Notice: switched from Gemini voice to Google TTS due to ${reasonDesc}. `;
       setMicErrorMsg(noticeDef.trim());
-      if (speechTokenRef.current !== myToken) return;
-      speakText(noticeDef + clean, { language, onDone: finish });
+      await speakViaGoogleOrExpo(noticeDef + clean);
       return;
     }
 
-    if (speechTokenRef.current !== myToken) return;
-    speakText(clean, {
-      language,
-      onDone: finish,
-    });
+    // 3. Google TTS (Male) direct mode (#4 option — 'device')
+    await speakViaGoogleOrExpo(clean);
   };
 
   useEffect(() => {
@@ -246,12 +303,60 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       setIsThinking(false);
       setLastAnswerSource('');
       setGeminiStatusMsg('');
+      setLiveStatus({ text: '', busy: false, level: 'info' });
+      setStatusLog([]);
+      setDiagLines([]);
+      setGeminiStatusListener((evt) => {
+        const ar = isArabicRef.current;
+        const ts = new Date().toTimeString().slice(0, 8);
+        let msg = '';
+        let busy = false;
+        let level = 'info';
+
+        if (evt.stage === 'text' && evt.state === 'start') {
+          msg = ar ? `جاري الاتصال بـ ${evt.model}...` : `Connecting to ${evt.model}...`;
+          busy = true;
+        } else if (evt.stage === 'text' && evt.state === 'ok') {
+          msg = ar ? `✅ رد ${evt.model} (${(evt.ms / 1000).toFixed(1)}ث)` : `✅ ${evt.model} replied (${(evt.ms / 1000).toFixed(1)}s)`;
+          level = 'ok';
+        } else if (evt.stage === 'text' && evt.state === 'error') {
+          const why = describeGeminiFailure(evt.daily ? `429 PerDay ${evt.detail}` : `${evt.status} ${evt.detail}`, ar);
+          msg = ar ? `❌ ${evt.model}: ${why}` : `❌ ${evt.model}: ${why}`;
+          level = 'error';
+        } else if (evt.stage === 'text' && evt.state === 'cooldown') {
+          msg = ar ? `⏳ إيقاف مؤقت لنص Gemini (${evt.sec}ث)` : `⏳ Gemini text cooldown (${evt.sec}s)`;
+          level = 'error';
+        } else if (evt.stage === 'tts' && evt.state === 'start') {
+          msg = ar ? `🎙️ جاري توليد صوت Gemini (${evt.model || 'TTS'})...` : `🎙️ Generating Gemini voice...`;
+          busy = true;
+        } else if (evt.stage === 'tts' && evt.state === 'ok') {
+          msg = ar ? `🔊 تم توليد صوت Gemini (${(evt.ms / 1000).toFixed(1)}ث)` : `🔊 Gemini audio ready (${(evt.ms / 1000).toFixed(1)}s)`;
+          level = 'ok';
+        } else if (evt.stage === 'tts' && evt.state === 'error') {
+          const why = describeGeminiFailure(evt.daily ? `429 PerDay ${evt.detail}` : `${evt.status} ${evt.detail}`, ar);
+          msg = ar ? `❌ صوت Gemini (${evt.status}): ${why}` : `❌ Gemini voice (${evt.status}): ${why}`;
+          level = 'error';
+        } else if (evt.stage === 'tts' && evt.state === 'cooldown') {
+          msg = ar ? `⏳ صوت Gemini في راحة مؤقتة (${evt.sec}ث)` : `⏳ Gemini voice cooldown (${evt.sec}s)`;
+          level = 'error';
+        } else if (evt.stage === 'route' && evt.state === 'local_saver') {
+          msg = ar ? `⚡ إجابة فورية محلياً (توفير الكوتا ✨)` : `⚡ Answered locally (Quota Saver ✨)`;
+          level = 'ok';
+        }
+
+        if (msg) {
+          setLiveStatus({ text: msg, busy, level });
+          setStatusLog((prev) => [`${ts} ${msg}`, ...prev].slice(0, 6));
+        }
+      });
+
       Promise.all([
         AsyncStorage.getItem(GEMINI_API_KEY_STORAGE),
         AsyncStorage.getItem(GEMINI_ENABLED_STORAGE),
         AsyncStorage.getItem(GEMINI_VOICE_STORAGE),
+        AsyncStorage.getItem(GEMINI_SAVER_STORAGE),
       ])
-        .then(([savedKey, savedEnabled, savedVoice]) => {
+        .then(([savedKey, savedEnabled, savedVoice, savedSaver]) => {
           const k = (savedKey || '').trim();
           setGeminiApiKey(k);
           setGeminiDraftKey(k);
@@ -259,6 +364,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
           if (savedVoice === 'samsung' || savedVoice === 'Orus' || savedVoice === 'Kore' || savedVoice === 'device') {
             setGeminiVoice(savedVoice);
           }
+          setSaverMode(savedSaver === null ? true : savedSaver === 'true');
         })
         .catch(() => {});
       isVoiceInputAvailable().then((avail) => setNativeMicReady(Boolean(avail))).catch(() => setNativeMicReady(false));
@@ -292,6 +398,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
         },
       });
     } else {
+      setGeminiStatusListener(null);
       clearAutoListenTimer();
       stopAllSpeech();
       stopNativeVoiceListening();
@@ -299,6 +406,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       setIsSpeaking(false);
     }
     return () => {
+      setGeminiStatusListener(null);
       clearAutoListenTimer();
       unsub();
       stopAllSpeech();
@@ -390,6 +498,40 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     }
   };
 
+  const handleToggleSaverMode = async (val) => {
+    setSaverMode(val);
+    await AsyncStorage.setItem(GEMINI_SAVER_STORAGE, val ? 'true' : 'false').catch(() => {});
+  };
+
+  const handleRunDiagnostics = async () => {
+    const candidate = geminiDraftKey.trim() || geminiApiKey.trim();
+    if (!candidate) {
+      setGeminiStatusMsg(isArabic ? 'أدخل مفتاح Gemini أولاً للفحص.' : 'Enter your Gemini key first.');
+      return;
+    }
+    resetGeminiCooldowns();
+    setIsDiagRunning(true);
+    setLiveStatus({
+      text: isArabic ? '🩺 جاري فحص كل نماذج Gemini (المفتاح + النص + الصوت)...' : '🩺 Running full Gemini diagnostics...',
+      busy: true,
+      level: 'info',
+    });
+    try {
+      const rows = await runGeminiDiagnostics(candidate, { includeTts: true });
+      setDiagLines(rows);
+      const anyFail = rows.some((r) => !r.ok);
+      setLiveStatus({
+        text: anyFail
+          ? (isArabic ? '⚠️ نتيجة الفحص ظاهرة داخل إعدادات Gemini' : '⚠️ Diagnostics complete — see Gemini panel')
+          : (isArabic ? '✅ كل نماذج Gemini (نص وصوت) شغالة بنجاح!' : '✅ All Gemini models (text & voice) healthy!'),
+        busy: false,
+        level: anyFail ? 'error' : 'ok',
+      });
+    } finally {
+      setIsDiagRunning(false);
+    }
+  };
+
   const handleTestGeminiKey = async () => {
     const candidate = geminiDraftKey.trim() || geminiApiKey.trim();
     setIsTestingKey(true);
@@ -455,6 +597,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
         {
           apiKey: geminiApiKeyRef.current,
           enabled: geminiEnabledRef.current,
+          alwaysUseGemini: !saverModeRef.current,
         }
       );
     } finally {
@@ -502,8 +645,8 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     const fallbackPrefix =
       result.source === 'local_fallback'
         ? (isArabic
-            ? `تنبيه: تعذّر الاتصال بـ جيميني (${String(result.fallbackReason || 'انقطاع الاتصال').slice(0, 40)})، فحولت للوضع الأوفلاين. `
-            : `Notice: Gemini unreachable, switched to offline mode. `)
+            ? `تنبيه: تعذّر الاتصال بـ جيميني (${describeGeminiFailure(result.fallbackReason, true)})، فحولت للوضع الأوفلاين. `
+            : `Notice: Gemini unreachable (${describeGeminiFailure(result.fallbackReason, false)}), switched to offline mode. `)
         : '';
     if (fallbackPrefix) {
       setMicErrorMsg(fallbackPrefix.trim());
@@ -628,17 +771,29 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                       <Text style={styles.geminiTestBtnText}>{isArabic ? 'اختبار 🔍' : 'Test 🔍'}</Text>
                     )}
                   </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.geminiTestBtn}
+                    onPress={handleRunDiagnostics}
+                    disabled={isDiagRunning}
+                    activeOpacity={0.8}
+                  >
+                    {isDiagRunning ? (
+                      <ActivityIndicator size="small" color="#4F46E5" />
+                    ) : (
+                      <Text style={styles.geminiTestBtnText}>{isArabic ? 'فحص 🩺' : 'Diag 🩺'}</Text>
+                    )}
+                  </TouchableOpacity>
                 </View>
 
                 <Text style={[styles.geminiStatusTxt, isArabic && { textAlign: 'right' }]}>
-                  {isArabic ? '🎙️ اختيار صوت الرد (Samsung TTS سريع وفوري):' : '🎙️ Choose Reply Voice (Samsung TTS Instant):'}
+                  {isArabic ? '🎙️ اختيار صوت الرد:' : '🎙️ Choose Reply Voice:'}
                 </Text>
                 <View style={[styles.geminiBtnRow, { flexWrap: 'wrap' }, isArabic && { flexDirection: 'row-reverse' }]}>
                   {[
                     { id: 'samsung', ar: 'Samsung TTS ⚡', en: 'Samsung TTS ⚡' },
                     { id: 'Orus', ar: 'Gemini راجل', en: 'Gemini Male' },
                     { id: 'Kore', ar: 'Gemini ست', en: 'Gemini Female' },
-                    { id: 'device', ar: 'افتراضي الموبايل', en: 'Device Default' },
+                    { id: 'device', ar: 'Google TTS (راجل)', en: 'Google TTS (Male)' },
                   ].map((v) => {
                     const active = geminiVoice === v.id;
                     return (
@@ -663,6 +818,21 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                   })}
                 </View>
 
+                {/* Quota Saver Switch (saves Gemini free-tier daily quota!) */}
+                <View style={{ flexDirection: isArabic ? 'row-reverse' : 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.geminiStatusTxt, isArabic && { textAlign: 'right' }]}>
+                      {isArabic ? 'توفير الكوتا ⚡ (0 استهلاك للأسئلة المباشرة)' : 'Quota Saver ⚡ (0 quota on known Qs)'}
+                    </Text>
+                  </View>
+                  <Switch
+                    value={saverMode}
+                    onValueChange={handleToggleSaverMode}
+                    trackColor={{ false: '#64748B', true: '#818CF8' }}
+                    thumbColor={saverMode ? '#4F46E5' : '#F8FAFC'}
+                  />
+                </View>
+
                 {Boolean(geminiApiKey.trim()) && (
                   <View style={[styles.geminiBtnRow, isArabic && { flexDirection: 'row-reverse' }]}>
                     <TouchableOpacity style={styles.geminiSecondaryBtn} onPress={handleToggleGeminiEnabled} activeOpacity={0.8}>
@@ -681,15 +851,62 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                 {Boolean(geminiStatusMsg) && (
                   <Text style={[styles.geminiStatusTxt, isArabic && { textAlign: 'right' }]}>{geminiStatusMsg}</Text>
                 )}
+
+                {diagLines.length > 0 && (
+                  <View style={{ backgroundColor: '#FFFFFF', borderRadius: 10, padding: 10, borderWidth: 1, borderColor: '#C7D2FE', gap: 4 }}>
+                    <Text style={[{ fontSize: 11, fontWeight: '800', color: '#3730A3' }, isArabic && { textAlign: 'right' }]}>
+                      {isArabic
+                        ? `تقرير الفحص الشامل (طلبات الجلسة: نص ${getGeminiUsage().text} • صوت ${getGeminiUsage().tts} • 429: ${getGeminiUsage().rateLimited})`
+                        : `Diagnostics (Session: text ${getGeminiUsage().text} • tts ${getGeminiUsage().tts} • 429: ${getGeminiUsage().rateLimited})`}
+                    </Text>
+                    {diagLines.map((d, idx) => (
+                      <Text key={idx} style={[{ fontSize: 11, fontWeight: '700', color: d.ok ? '#065F46' : '#B91C1C' }, isArabic && { textAlign: 'right' }]}>
+                        {d.ok ? '✅' : '❌'} {d.label} ({d.status}): {d.message}
+                      </Text>
+                    ))}
+                  </View>
+                )}
+
+                {statusLog.length > 0 && (
+                  <View style={{ backgroundColor: '#FFFFFF', borderRadius: 10, padding: 8, borderWidth: 1, borderColor: '#E2E8F0', gap: 2 }}>
+                    <Text style={[{ fontSize: 10.5, fontWeight: '800', color: '#475569' }, isArabic && { textAlign: 'right' }]}>
+                      {isArabic ? 'سجل الاتصال المباشر:' : 'Live Request Log:'}
+                    </Text>
+                    {statusLog.map((line, i) => (
+                      <Text key={i} style={[{ fontSize: 10, color: '#334155' }, isArabic && { textAlign: 'right' }]}>
+                        {line}
+                      </Text>
+                    ))}
+                  </View>
+                )}
               </View>
             )}
 
-            {/* Thinking Indicator */}
-            {isThinking && (
-              <View style={[styles.thinkingBanner, isArabic && { flexDirection: 'row-reverse' }]}>
-                <ActivityIndicator size="small" color="#4F46E5" />
-                <Text style={styles.thinkingText}>
-                  {isArabic ? 'جاري الفهم والتحليل بـ Gemini ✨...' : 'Thinking with Gemini ✨...'}
+            {/* Live Progress Bar & Connection Status Banner (Always visible when connecting / reporting errors) */}
+            {(isThinking || liveStatus.busy || Boolean(liveStatus.text)) && (
+              <View
+                style={{
+                  backgroundColor: liveStatus.level === 'error' ? '#FEF2F2' : liveStatus.level === 'ok' ? '#ECFDF5' : '#EEF2FF',
+                  borderWidth: 1,
+                  borderColor: liveStatus.level === 'error' ? '#FCA5A5' : liveStatus.level === 'ok' ? '#A7F3D0' : '#C7D2FE',
+                  borderRadius: 12,
+                  paddingHorizontal: 12,
+                  paddingVertical: 9,
+                  gap: 6,
+                }}
+              >
+                <IndeterminateBar active={isThinking || liveStatus.busy} />
+                <Text
+                  style={[
+                    {
+                      fontSize: 12,
+                      fontWeight: '800',
+                      color: liveStatus.level === 'error' ? '#B91C1C' : liveStatus.level === 'ok' ? '#065F46' : '#3730A3',
+                    },
+                    isArabic && { textAlign: 'right' },
+                  ]}
+                >
+                  {liveStatus.text || (isArabic ? 'جاري الفهم والتحليل بـ Gemini ✨...' : 'Thinking with Gemini ✨...')}
                 </Text>
               </View>
             )}

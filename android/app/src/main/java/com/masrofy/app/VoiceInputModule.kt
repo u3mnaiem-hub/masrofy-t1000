@@ -53,6 +53,11 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
     private var samsungTtsInitFailed = false
     private var activeSamsungPromise: Promise? = null
     private var activeSamsungUtteranceId: String? = null
+    private var googleTts: TextToSpeech? = null
+    private var googleTtsReady = false
+    private var googleTtsInitFailed = false
+    private var activeGooglePromise: Promise? = null
+    private var activeGoogleUtteranceId: String? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isSessionActive = false
@@ -415,6 +420,7 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
                 // Stop any active playback before opening the mic so audio focus is clean
                 stopPcmInternal()
                 stopSamsungTtsInternal()
+                stopGoogleTtsInternal()
                 cancelPendingTimers()
                 destroyRecognizer()
 
@@ -968,6 +974,189 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
+    private fun settleActiveGooglePromise(value: Boolean) {
+        val p = activeGooglePromise
+        activeGooglePromise = null
+        activeGoogleUtteranceId = null
+        if (p != null) {
+            try { p.resolve(value) } catch (_: Exception) {}
+        }
+    }
+
+    private fun stopGoogleTtsInternal() {
+        try {
+            googleTts?.stop()
+        } catch (_: Exception) {}
+        settleActiveGooglePromise(true)
+    }
+
+    @ReactMethod
+    fun stopGoogleTts(promise: Promise) {
+        UiThreadUtil.runOnUiThread {
+            stopGoogleTtsInternal()
+            promise.resolve(true)
+        }
+    }
+
+    private fun dispatchGoogleSpeak(
+        tts: TextToSpeech,
+        text: String,
+        languageCode: String,
+        preferMale: Boolean,
+        rate: Float,
+        promise: Promise
+    ) {
+        try {
+            stopGoogleTtsInternal()
+            val isEn = languageCode.startsWith("en", ignoreCase = true)
+            var langRes = tts.setLanguage(if (isEn) Locale.US else Locale("ar", "EG"))
+            if (!isEn && (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED)) {
+                langRes = tts.setLanguage(Locale("ar", "XA"))
+            }
+            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                langRes = tts.setLanguage(if (isEn) Locale.ENGLISH else Locale("ar"))
+            }
+            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                promise.resolve(false)
+                return
+            }
+
+            if (!isEn && preferMale && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                try {
+                    val arVoices = tts.voices?.filter { v ->
+                        v?.locale?.language?.startsWith("ar", ignoreCase = true) == true
+                    } ?: emptyList()
+                    if (arVoices.isNotEmpty()) {
+                        val scored = arVoices.maxByOrNull { v ->
+                            val name = (v.name ?: "").lowercase(Locale.ROOT)
+                            var score = 0
+                            if (Regex("(ard|are|male|man|rajul)", RegexOption.IGNORE_CASE).containsMatchIn(name)) score += 100
+                            if (!v.isNetworkConnectionRequired) score += 20
+                            if (v.locale.country.equals("EG", ignoreCase = true)) score += 10
+                            score
+                        }
+                        if (scored != null) {
+                            val name = (scored.name ?: "").lowercase(Locale.ROOT)
+                            if (Regex("(ard|are|male|man|rajul)", RegexOption.IGNORE_CASE).containsMatchIn(name)) {
+                                tts.voice = scored
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            tts.setSpeechRate(rate.coerceIn(0.6f, 2.0f))
+            tts.setPitch(1.0f)
+
+            val uttId = "gtts_${UUID.randomUUID()}"
+            activeGooglePromise = promise
+            activeGoogleUtteranceId = uttId
+
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    UiThreadUtil.runOnUiThread {
+                        if (activeGoogleUtteranceId == utteranceId) {
+                            settleActiveGooglePromise(true)
+                        }
+                    }
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    UiThreadUtil.runOnUiThread {
+                        if (activeGoogleUtteranceId == utteranceId) {
+                            settleActiveGooglePromise(false)
+                        }
+                    }
+                }
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    UiThreadUtil.runOnUiThread {
+                        if (activeGoogleUtteranceId == utteranceId) {
+                            settleActiveGooglePromise(false)
+                        }
+                    }
+                }
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    UiThreadUtil.runOnUiThread {
+                        if (activeGoogleUtteranceId == utteranceId) {
+                            settleActiveGooglePromise(true)
+                        }
+                    }
+                }
+            })
+
+            val params = Bundle()
+            val status = tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, uttId)
+            if (status != TextToSpeech.SUCCESS) {
+                settleActiveGooglePromise(false)
+            }
+        } catch (_: Exception) {
+            settleActiveGooglePromise(false)
+        }
+    }
+
+    @ReactMethod
+    fun speakWithGoogleTts(
+        text: String,
+        languageCode: String,
+        preferMale: Boolean,
+        rateDouble: Double,
+        promise: Promise
+    ) {
+        UiThreadUtil.runOnUiThread {
+            try {
+                if (text.isBlank() || googleTtsInitFailed) {
+                    promise.resolve(false)
+                    return@runOnUiThread
+                }
+                val rate = if (rateDouble > 0.0) rateDouble.toFloat() else 1.1f
+                val existing = googleTts
+                if (existing != null && googleTtsReady) {
+                    dispatchGoogleSpeak(existing, text, languageCode, preferMale, rate, promise)
+                    return@runOnUiThread
+                }
+
+                // Initialize Google TTS engine explicitly ("com.google.android.tts") with a 2.5s init timeout
+                val initSettled = AtomicBoolean(false)
+                var initTts: TextToSpeech? = null
+                val initTimeoutRunnable = Runnable {
+                    if (initSettled.compareAndSet(false, true)) {
+                        googleTtsReady = false
+                        googleTtsInitFailed = true
+                        try { initTts?.shutdown() } catch (_: Exception) {}
+                        promise.resolve(false)
+                    }
+                }
+                mainHandler.postDelayed(initTimeoutRunnable, 2500L)
+
+                initTts = TextToSpeech(reactContext, { status ->
+                    UiThreadUtil.runOnUiThread {
+                        mainHandler.removeCallbacks(initTimeoutRunnable)
+                        if (!initSettled.compareAndSet(false, true)) {
+                            try { initTts?.shutdown() } catch (_: Exception) {}
+                            return@runOnUiThread
+                        }
+                        val engine = initTts
+                        if (status == TextToSpeech.SUCCESS && engine != null) {
+                            googleTts = engine
+                            googleTtsReady = true
+                            googleTtsInitFailed = false
+                            dispatchGoogleSpeak(engine, text, languageCode, preferMale, rate, promise)
+                        } else {
+                            googleTtsReady = false
+                            googleTtsInitFailed = true
+                            try { engine?.shutdown() } catch (_: Exception) {}
+                            promise.resolve(false)
+                        }
+                    }
+                }, "com.google.android.tts")
+            } catch (_: Exception) {
+                googleTtsInitFailed = true
+                promise.resolve(false)
+            }
+        }
+    }
+
     @ReactMethod
     fun finishAndRemoveTask() {
         UiThreadUtil.runOnUiThread {
@@ -1011,6 +1200,10 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
             try { samsungTts?.shutdown() } catch (_: Exception) {}
             samsungTts = null
             samsungTtsReady = false
+            stopGoogleTtsInternal()
+            try { googleTts?.shutdown() } catch (_: Exception) {}
+            googleTts = null
+            googleTtsReady = false
         }
     }
 }

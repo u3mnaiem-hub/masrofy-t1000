@@ -3,8 +3,14 @@ import { answerConversationalQuestion } from './smartFinancialQuery.js';
 export const GEMINI_API_KEY_STORAGE = '@masrofy_t1000_gemini_api_key';
 export const GEMINI_ENABLED_STORAGE = '@masrofy_t1000_gemini_enabled';
 export const GEMINI_VOICE_STORAGE = '@masrofy_t1000_gemini_voice';
+export const GEMINI_SAVER_STORAGE = '@masrofy_t1000_gemini_quota_saver';
 
 const GEMINI_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
+const GEMINI_TTS_MODELS = [
+  'gemini-2.5-flash-preview-tts',
+  'gemini-3.1-flash-tts-preview',
+];
+let cachedWorkingTtsModel = GEMINI_TTS_MODEL;
 
 const FAST_GEMINI_MODELS = [
   'gemini-2.5-flash-lite',
@@ -337,6 +343,84 @@ const buildSystemPrompt = (snapshot, isArabic) => {
   ].join('\n');
 };
 
+// =====================================================================
+// Live status events, usage counters, quota parsing & friendly failure text
+// =====================================================================
+let statusListener = null;
+export const setGeminiStatusListener = (fn) => {
+  statusListener = typeof fn === 'function' ? fn : null;
+};
+const emitStatus = (evt) => {
+  if (!statusListener) return;
+  try {
+    statusListener({ ts: Date.now(), ...evt });
+  } catch {}
+};
+
+const usage = { text: 0, tts: 0, rateLimited: 0 };
+export const getGeminiUsage = () => ({ ...usage });
+
+let ttsCooldownUntil = 0;
+let ttsCooldownReason = '';
+export const getGeminiTtsCooldownSec = () => Math.max(0, Math.ceil((ttsCooldownUntil - Date.now()) / 1000));
+let textCooldownUntil = 0;
+let textCooldownReason = '';
+export const getGeminiTextCooldownSec = () => Math.max(0, Math.ceil((textCooldownUntil - Date.now()) / 1000));
+export const resetGeminiCooldowns = () => {
+  ttsCooldownUntil = 0;
+  textCooldownUntil = 0;
+  ttsCooldownReason = '';
+  textCooldownReason = '';
+};
+
+/**
+ * Reads Google's REAL error body (message, quota metric, retry delay) so the user sees the true reason.
+ */
+const parseGeminiErrorResponse = async (res) => {
+  const body = await res.text().catch(() => '');
+  let message = String(body || '').slice(0, 220);
+  let quotaId = '';
+  let retrySec = 0;
+  try {
+    const j = JSON.parse(body);
+    message = j?.error?.message || message;
+    for (const d of j?.error?.details || []) {
+      if (Array.isArray(d?.violations)) {
+        for (const v of d.violations) {
+          quotaId = quotaId || v?.quotaId || v?.quotaMetric || '';
+        }
+      }
+      if (d?.retryDelay) {
+        const m = String(d.retryDelay).match(/([\d.]+)s/);
+        if (m) retrySec = Math.ceil(Number(m[1]));
+      }
+    }
+  } catch {}
+  const daily = /PerDay/i.test(quotaId) || /per day|daily/i.test(message);
+  return { message: String(message).slice(0, 220), quotaId, retrySec, daily };
+};
+
+export const describeGeminiFailure = (reason, isArabic = true) => {
+  const r = String(reason || '');
+  if (/429/.test(r)) {
+    const daily = /PerDay|per day|daily|DAILY/i.test(r);
+    return isArabic
+      ? daily
+        ? 'خلص الحد اليومي المجاني من جوجل لهذا النموذج (429)'
+        : 'وصلت لحد الطلبات في الدقيقة على الباقة المجانية (429)'
+      : daily
+        ? 'Free daily quota exhausted for this model (429)'
+        : 'Free-tier per-minute limit reached (429)';
+  }
+  if (/INVALID_API_KEY|401|403/.test(r)) return isArabic ? 'مفتاح Gemini غير صالح أو غير مفعّل' : 'Invalid Gemini API key';
+  if (/abort|timeout|TIMEOUT/i.test(r)) return isArabic ? 'انتهت مهلة الانتظار (النت بطيء أو سيرفر جوجل مشغول)' : 'Request timed out';
+  if (/404/.test(r)) return isArabic ? 'النموذج غير متاح على مفتاحك (404)' : 'Model not available on this key (404)';
+  if (/400/.test(r)) return isArabic ? 'جوجل رفضت الطلب (400)' : 'Request rejected (400)';
+  if (/50\d/.test(r)) return isArabic ? 'ضغط على سيرفرات جوجل (5xx)' : 'Google servers busy (5xx)';
+  if (/network|fetch|OFFLINE|failed/i.test(r)) return isArabic ? 'مفيش اتصال بالإنترنت' : 'No internet connection';
+  return isArabic ? `سبب تقني: ${r.slice(0, 70) || 'غير معروف'}` : `Technical reason: ${r.slice(0, 70) || 'unknown'}`;
+};
+
 const fetchWithTimeout = async (url, options, timeoutMs = GEMINI_TIMEOUT_MS) => {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
@@ -351,10 +435,20 @@ const fetchWithTimeout = async (url, options, timeoutMs = GEMINI_TIMEOUT_MS) => 
   }
 };
 
-const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) => {
+const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [], bypassCooldown = false, modelsOverride = null }) => {
   const cleanKey = String(apiKey || '').trim();
   if (!cleanKey) {
     throw new Error('NO_API_KEY');
+  }
+
+  if (!bypassCooldown && Date.now() < textCooldownUntil) {
+    emitStatus({
+      stage: 'text',
+      state: 'cooldown',
+      sec: Math.ceil((textCooldownUntil - Date.now()) / 1000),
+      detail: textCooldownReason,
+    });
+    throw new Error(`HTTP_429:COOLDOWN ${textCooldownReason}`);
   }
 
   const contents = [];
@@ -371,14 +465,15 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
     parts: [{ text: String(userText) }],
   });
 
-  const discovered = await discoverAvailableModels(cleanKey);
+  const discovered = modelsOverride && modelsOverride.length ? modelsOverride : await discoverAvailableModels(cleanKey);
   const candidateModels =
-    cachedWorkingModel && cachedDiscoveredForKey === cleanKey
+    !modelsOverride && cachedWorkingModel && cachedDiscoveredForKey === cleanKey
       ? [cachedWorkingModel, ...discovered.filter((m) => m !== cachedWorkingModel)]
       : discovered;
 
   let lastError = null;
   let rateLimitError = null;
+  let lastRateInfo = null;
   for (const model of candidateModels) {
     const is25Model = /2\.5/i.test(model);
     const payload = {
@@ -395,6 +490,9 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
     };
 
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+    const startedAt = Date.now();
+    emitStatus({ stage: 'text', state: 'start', model });
+    usage.text += 1;
     try {
       const res = await fetchWithTimeout(url, {
         method: 'POST',
@@ -403,20 +501,26 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
       });
 
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        let errDetail = '';
-        try {
-          const parsedErr = JSON.parse(errBody);
-          errDetail = parsedErr?.error?.message || '';
-        } catch {
-          errDetail = errBody.slice(0, 140);
-        }
+        const info = await parseGeminiErrorResponse(res);
+        const errDetail = info.message;
+        const tag = `${info.daily ? 'DAILY ' : ''}${info.quotaId || ''}`.trim();
+        emitStatus({
+          stage: 'text',
+          state: 'error',
+          model,
+          status: res.status,
+          detail: errDetail,
+          daily: info.daily,
+          retrySec: info.retrySec,
+        });
 
         if (res.status === 401 || res.status === 403 || (res.status === 400 && /api[_ ]?key/i.test(errDetail))) {
           throw new Error(`INVALID_API_KEY:${res.status}:${errDetail}`);
         }
         if (res.status === 429) {
-          rateLimitError = new Error(`HTTP_429:${errDetail || model}`);
+          usage.rateLimited += 1;
+          lastRateInfo = info;
+          rateLimitError = new Error(`HTTP_429:${tag} ${errDetail || model}`.trim());
           lastError = rateLimitError;
           continue;
         }
@@ -431,6 +535,7 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
       const parts = data?.candidates?.[0]?.content?.parts || [];
       const rawText = parts.map((p) => p?.text || '').join('').trim();
       if (!rawText) {
+        emitStatus({ stage: 'text', state: 'error', model, status: 200, detail: 'EMPTY_RESPONSE' });
         lastError = new Error(`EMPTY_RESPONSE:${model}`);
         continue;
       }
@@ -438,13 +543,52 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
       const jsonMatch = rawText.match(/\{[\s\S]*\}/);
       const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawText);
       cachedWorkingModel = model;
+      emitStatus({ stage: 'text', state: 'ok', model, ms: Date.now() - startedAt });
       return { parsed, model };
     } catch (err) {
       lastError = err;
       if (String(err?.message || '').startsWith('INVALID_API_KEY')) {
         throw err;
       }
+      if (!/^HTTP_|^EMPTY_/.test(String(err?.message || ''))) {
+        emitStatus({
+          stage: 'text',
+          state: 'error',
+          model,
+          status: 0,
+          detail: String(err?.name === 'AbortError' ? 'TIMEOUT' : err?.message || 'NETWORK'),
+        });
+      }
     }
+  }
+
+  // If fast defaults failed with 429/404 and we didn't override models, discover other models on the key (e.g. gemini-3-flash / gemini-2.5-pro)
+  if (!modelsOverride && (rateLimitError || (lastError && /HTTP_404/.test(String(lastError?.message || ''))))) {
+    try {
+      const moreModels = await discoverAvailableModels(cleanKey, true);
+      const untried = moreModels.filter((m) => !candidateModels.includes(m));
+      if (untried.length > 0) {
+        return await callGeminiJson({
+          apiKey: cleanKey,
+          systemPrompt,
+          userText,
+          history,
+          bypassCooldown: true,
+          modelsOverride: untried,
+        });
+      }
+    } catch (fallbackErr) {
+      if (String(fallbackErr?.message || '').startsWith('INVALID_API_KEY')) {
+        throw fallbackErr;
+      }
+      lastError = fallbackErr;
+    }
+  }
+
+  if (rateLimitError && !bypassCooldown) {
+    const coolSec = lastRateInfo?.daily ? 30 * 60 : Math.max(20, lastRateInfo?.retrySec || 60);
+    textCooldownUntil = Date.now() + coolSec * 1000;
+    textCooldownReason = `${lastRateInfo?.daily ? 'DAILY ' : ''}${lastRateInfo?.quotaId || ''}`.trim();
   }
 
   throw rateLimitError || lastError || new Error('GEMINI_FAILED');
@@ -463,7 +607,9 @@ export const testGeminiApiKey = async (apiKey) => {
       apiKey: cleanKey,
       systemPrompt: '',
       userText: 'Reply with strict JSON only: {"ok":true}',
+      bypassCooldown: true,
     });
+    textCooldownUntil = 0;
     return {
       ok: true,
       model,
@@ -480,18 +626,125 @@ export const testGeminiApiKey = async (apiKey) => {
       };
     }
     if (msg.startsWith('HTTP_429')) {
+      const whyAr = describeGeminiFailure(msg, true);
+      const whyEn = describeGeminiFailure(msg, false);
       return {
         ok: false,
-        messageAr: 'المفتاح صحيح لكن تم الوصول للحد المجاني المؤقت (429) — انتظر دقيقة وجرب تاني.',
-        messageEn: 'Rate limit reached (429) — wait a minute and retry.',
+        messageAr: `المفتاح صحيح لكن: ${whyAr}. رد جوجل الأصلي: ${msg.replace(/^HTTP_429:/, '').slice(0, 160)}`,
+        messageEn: `Key is valid but: ${whyEn}. Google said: ${msg.replace(/^HTTP_429:/, '').slice(0, 160)}`,
       };
     }
     return {
       ok: false,
-      messageAr: `تعذّر الاتصال بـ Gemini حالياً (${msg.slice(0, 90)})`,
-      messageEn: `Could not reach Gemini (${msg.slice(0, 90)})`,
+      messageAr: `تعذّر الاتصال بـ Gemini: ${describeGeminiFailure(msg, true)}`,
+      messageEn: `Could not reach Gemini: ${describeGeminiFailure(msg, false)}`,
     };
   }
+};
+
+/**
+ * Full step-by-step diagnostics — shows the REAL HTTP status + Google's own message for:
+ *  (1) key validity / model list, (2) text model, (3) voice (TTS) model.
+ * Never blocked by local cooldowns so you always see the true current state.
+ */
+export const runGeminiDiagnostics = async (apiKey, { includeTts = true } = {}) => {
+  const cleanKey = String(apiKey || '').trim();
+  const lines = [];
+  if (!cleanKey) {
+    return [{ label: 'المفتاح', ok: false, status: 0, message: 'لا يوجد مفتاح محفوظ' }];
+  }
+
+  // 1. Models list (validates the key without spending generation quota)
+  try {
+    const res = await fetchWithTimeout(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`,
+      { method: 'GET' },
+      8000
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const count = (data?.models || []).length;
+      lines.push({ label: 'المفتاح', ok: true, status: 200, message: `صالح — ${count} نموذج متاح` });
+    } else {
+      const info = await parseGeminiErrorResponse(res);
+      lines.push({ label: 'المفتاح', ok: false, status: res.status, message: info.message });
+    }
+  } catch (e) {
+    lines.push({ label: 'المفتاح', ok: false, status: 0, message: describeGeminiFailure(e?.name === 'AbortError' ? 'TIMEOUT' : e?.message, true) });
+  }
+
+  // 2. Each fast text model separately (each has its own free quota)
+  for (const model of FAST_GEMINI_MODELS) {
+    const t0 = Date.now();
+    try {
+      const res = await fetchWithTimeout(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: 'قل: تمام' }] }],
+            generationConfig: {
+              maxOutputTokens: 8,
+              ...(/2\.5/.test(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+            },
+          }),
+        },
+        8000
+      );
+      if (res.ok) {
+        lines.push({ label: `نص: ${model}`, ok: true, status: 200, message: `شغال (${((Date.now() - t0) / 1000).toFixed(1)} ثانية)` });
+      } else {
+        const info = await parseGeminiErrorResponse(res);
+        lines.push({
+          label: `نص: ${model}`,
+          ok: false,
+          status: res.status,
+          message: `${info.daily ? '[حد يومي] ' : ''}${info.message}`,
+        });
+      }
+    } catch (e) {
+      lines.push({ label: `نص: ${model}`, ok: false, status: 0, message: describeGeminiFailure(e?.name === 'AbortError' ? 'TIMEOUT' : e?.message, true) });
+    }
+  }
+
+  // 3. Voice model
+  if (includeTts) {
+    const t0 = Date.now();
+    try {
+      const res = await fetchWithTimeout(
+        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TTS_MODEL}:generateContent?key=${encodeURIComponent(cleanKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: 'Say naturally: ok' }] }],
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Orus' } } },
+            },
+          }),
+        },
+        12000
+      );
+      if (res.ok) {
+        lines.push({ label: 'صوت Gemini', ok: true, status: 200, message: `شغال (${((Date.now() - t0) / 1000).toFixed(1)} ثانية)` });
+        ttsCooldownUntil = 0;
+      } else {
+        const info = await parseGeminiErrorResponse(res);
+        lines.push({
+          label: 'صوت Gemini',
+          ok: false,
+          status: res.status,
+          message: `${info.daily ? '[حد يومي] ' : ''}${info.message}`,
+        });
+      }
+    } catch (e) {
+      lines.push({ label: 'صوت Gemini', ok: false, status: 0, message: describeGeminiFailure(e?.name === 'AbortError' ? 'TIMEOUT' : e?.message, true) });
+    }
+  }
+
+  return lines;
 };
 
 /**
@@ -505,7 +758,7 @@ export const answerHybridQuestion = async (
   questionText,
   contextData = {},
   convState = null,
-  { apiKey = '', enabled = true } = {}
+  { apiKey = '', enabled = true, alwaysUseGemini = true } = {}
 ) => {
   const isArabic = (contextData?.language || 'ar') === 'ar';
   const clean = String(questionText || '').trim();
@@ -519,6 +772,13 @@ export const answerHybridQuestion = async (
   const hasKey = Boolean(String(apiKey || '').trim());
   if (!enabled || !hasKey) {
     return { ...quickLocal, source: 'local' };
+  }
+
+  // 1b. QUOTA SAVER: the free Gemini tier has tight daily/per-minute limits, so questions the local engine
+  // already understands (exact numbers, 0 quota, instant) are answered locally. Gemini handles open-ended ones.
+  if (!alwaysUseGemini && quickLocal.ok && quickLocal.intent && quickLocal.intent !== 'unknown') {
+    emitStatus({ stage: 'route', state: 'local_saver', detail: quickLocal.intent });
+    return { ...quickLocal, source: 'local_saver' };
   }
 
   // 2. Call Gemini Hybrid Layer
@@ -622,6 +882,13 @@ export const synthesizeGeminiHumanVoice = async (
     return { ok: false };
   }
 
+  // Skip the network entirely while Google's voice quota is exhausted (saves quota & avoids long waits)
+  if (Date.now() < ttsCooldownUntil) {
+    const sec = Math.ceil((ttsCooldownUntil - Date.now()) / 1000);
+    emitStatus({ stage: 'tts', state: 'cooldown', sec, detail: ttsCooldownReason });
+    return { ok: false, status: 429, reason: `HTTP_429:COOLDOWN ${ttsCooldownReason}`.trim(), cooldownSec: sec };
+  }
+
   // Short TTS framing prefix is REQUIRED by gemini-2.5-flash-preview-tts so it reads questions/statements aloud instead of rejecting with HTTP 400
   const ttsPrompt = isArabic ? `اقرأ التالي بصوت طبيعي: ${cleanText}` : `Say naturally: ${cleanText}`;
   const payload = {
@@ -638,41 +905,93 @@ export const synthesizeGeminiHumanVoice = async (
     },
   };
 
-  try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TTS_MODEL}:generateContent?key=${encodeURIComponent(cleanKey)}`;
-    const res = await fetchWithTimeout(
-      url,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      },
-      12000
-    );
+  const ttsCandidates = [
+    cachedWorkingTtsModel,
+    ...GEMINI_TTS_MODELS.filter((m) => m !== cachedWorkingTtsModel),
+  ];
 
-    if (!res.ok) {
-      return { ok: false, status: res.status, reason: `HTTP_${res.status}` };
+  let lastFail = { ok: false, reason: 'UNAVAILABLE' };
+  let lastRateInfo = null;
+
+  for (const ttsModel of ttsCandidates) {
+    const startedAt = Date.now();
+    emitStatus({ stage: 'tts', state: 'start', model: ttsModel });
+    usage.tts += 1;
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${ttsModel}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        10000
+      );
+
+      if (!res.ok) {
+        const info = await parseGeminiErrorResponse(res);
+        emitStatus({
+          stage: 'tts',
+          state: 'error',
+          model: ttsModel,
+          status: res.status,
+          detail: info.message,
+          daily: info.daily,
+          retrySec: info.retrySec,
+        });
+        if (res.status === 429) {
+          usage.rateLimited += 1;
+          lastRateInfo = info;
+        }
+        lastFail = {
+          ok: false,
+          status: res.status,
+          reason: `HTTP_${res.status}:${info.daily ? 'DAILY ' : ''}${info.message}`,
+          detail: info.message,
+          daily: info.daily,
+        };
+        if (res.status === 404 || res.status === 429 || res.status === 500 || res.status === 503) {
+          continue;
+        }
+        return lastFail;
+      }
+
+      const data = await res.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const audioPart = parts.find((p) => p?.inlineData?.data);
+      if (!audioPart?.inlineData?.data) {
+        emitStatus({ stage: 'tts', state: 'error', model: ttsModel, status: 200, detail: 'NO_AUDIO' });
+        lastFail = { ok: false, reason: 'NO_AUDIO' };
+        continue;
+      }
+
+      const mime = String(audioPart.inlineData.mimeType || '');
+      const rateMatch = mime.match(/rate=(\d+)/i);
+      const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+
+      cachedWorkingTtsModel = ttsModel;
+      emitStatus({ stage: 'tts', state: 'ok', model: ttsModel, ms: Date.now() - startedAt });
+      return {
+        ok: true,
+        model: ttsModel,
+        base64: audioPart.inlineData.data,
+        sampleRate: Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 24000,
+      };
+    } catch (err) {
+      const why = String(err?.name === 'AbortError' ? 'TIMEOUT' : err?.message || 'NETWORK');
+      emitStatus({ stage: 'tts', state: 'error', model: ttsModel, status: 0, detail: why });
+      lastFail = { ok: false, reason: why };
     }
-
-    const data = await res.json();
-    const parts = data?.candidates?.[0]?.content?.parts || [];
-    const audioPart = parts.find((p) => p?.inlineData?.data);
-    if (!audioPart?.inlineData?.data) {
-      return { ok: false, reason: 'NO_AUDIO' };
-    }
-
-    const mime = String(audioPart.inlineData.mimeType || '');
-    const rateMatch = mime.match(/rate=(\d+)/i);
-    const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
-
-    return {
-      ok: true,
-      base64: audioPart.inlineData.data,
-      sampleRate: Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 24000,
-    };
-  } catch (err) {
-    return { ok: false, reason: String(err?.message || 'TIMEOUT') };
   }
+
+  if (lastFail?.status === 429 && lastRateInfo) {
+    const coolSec = lastRateInfo.daily ? 30 * 60 : Math.max(20, lastRateInfo.retrySec || 60);
+    ttsCooldownUntil = Date.now() + coolSec * 1000;
+    ttsCooldownReason = `${lastRateInfo.daily ? 'DAILY ' : ''}${lastRateInfo.quotaId || ''}`.trim();
+  }
+
+  return lastFail;
 };
 
 /**
