@@ -7,6 +7,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -17,6 +20,7 @@ import android.provider.MediaStore
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Base64
 import androidx.core.content.FileProvider
 import com.facebook.react.bridge.ActivityEventListener
 import com.facebook.react.bridge.Arguments
@@ -29,6 +33,7 @@ import com.facebook.react.bridge.UiThreadUtil
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class VoiceInputModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
@@ -36,6 +41,9 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
     private var speechRecognizer: SpeechRecognizer? = null
     private var cameraPromise: Promise? = null
     private var pendingPhotoFile: File? = null
+    private val audioLock = Any()
+    private var activeAudioTrack: AudioTrack? = null
+    private val audioPlaybackSeq = AtomicLong(0L)
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isSessionActive = false
@@ -697,6 +705,109 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
+    private fun stopPcmInternal() {
+        audioPlaybackSeq.incrementAndGet()
+        synchronized(audioLock) {
+            try {
+                activeAudioTrack?.let { track ->
+                    try { track.pause() } catch (_: Exception) {}
+                    try { track.flush() } catch (_: Exception) {}
+                    try { track.stop() } catch (_: Exception) {}
+                    try { track.release() } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {
+            } finally {
+                activeAudioTrack = null
+            }
+        }
+    }
+
+    @ReactMethod
+    fun stopPcmAudio(promise: Promise) {
+        try {
+            stopPcmInternal()
+            promise.resolve(true)
+        } catch (_: Exception) {
+            promise.resolve(false)
+        }
+    }
+
+    @ReactMethod
+    fun playPcmBase64(base64Audio: String, sampleRateDouble: Double, promise: Promise) {
+        val sampleRate = if (sampleRateDouble >= 8000.0) sampleRateDouble.toInt() else 24000
+        stopPcmInternal()
+        val mySeq = audioPlaybackSeq.incrementAndGet()
+
+        Thread {
+            var track: AudioTrack? = null
+            try {
+                val pcmBytes = Base64.decode(base64Audio, Base64.DEFAULT)
+                if (pcmBytes.isEmpty()) {
+                    promise.resolve(false)
+                    return@Thread
+                }
+
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4096)
+
+                val builtTrack = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+
+                track = builtTrack
+                synchronized(audioLock) {
+                    if (audioPlaybackSeq.get() != mySeq) {
+                        try { builtTrack.release() } catch (_: Exception) {}
+                        promise.resolve(false)
+                        return@Thread
+                    }
+                    activeAudioTrack = builtTrack
+                }
+
+                builtTrack.play()
+                var offset = 0
+                val chunkSize = 4096
+                while (offset < pcmBytes.size && audioPlaybackSeq.get() == mySeq) {
+                    val toWrite = minOf(chunkSize, pcmBytes.size - offset)
+                    val written = builtTrack.write(pcmBytes, offset, toWrite)
+                    if (written <= 0) break
+                    offset += written
+                }
+
+                if (audioPlaybackSeq.get() == mySeq) {
+                    try { builtTrack.stop() } catch (_: Exception) {}
+                }
+                promise.resolve(true)
+            } catch (e: Exception) {
+                promise.resolve(false)
+            } finally {
+                synchronized(audioLock) {
+                    if (activeAudioTrack === track) {
+                        activeAudioTrack = null
+                    }
+                }
+                try { track?.release() } catch (_: Exception) {}
+            }
+        }.start()
+    }
+
     @ReactMethod
     fun finishAndRemoveTask() {
         UiThreadUtil.runOnUiThread {
@@ -730,6 +841,7 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
 
     override fun invalidate() {
         super.invalidate()
+        stopPcmInternal()
         UiThreadUtil.runOnUiThread {
             isSessionActive = false
             sessionId += 1

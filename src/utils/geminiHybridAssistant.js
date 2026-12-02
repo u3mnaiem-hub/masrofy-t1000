@@ -2,6 +2,9 @@ import { answerConversationalQuestion } from './smartFinancialQuery.js';
 
 export const GEMINI_API_KEY_STORAGE = '@masrofy_t1000_gemini_api_key';
 export const GEMINI_ENABLED_STORAGE = '@masrofy_t1000_gemini_enabled';
+export const GEMINI_VOICE_STORAGE = '@masrofy_t1000_gemini_voice';
+
+const GEMINI_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 
 const FALLBACK_GEMINI_MODELS = [
   'gemini-2.5-flash',
@@ -477,5 +480,75 @@ export const answerHybridQuestion = async (
       source: 'local_fallback',
       fallbackReason: String(err?.message || 'OFFLINE'),
     };
+  }
+};
+
+/**
+ * Generates natural human-sounding speech (raw 16-bit PCM 24kHz mono base64)
+ * using Gemini's native TTS model (gemini-2.5-flash-preview-tts).
+ * Supported voices: 'Orus' (warm natural male), 'Kore' (warm natural female).
+ */
+export const synthesizeGeminiHumanVoice = async (
+  text,
+  { apiKey = '', voiceName = 'Orus', isArabic = true } = {}
+) => {
+  const cleanKey = String(apiKey || '').trim();
+  const cleanText = String(text || '').replace(/[*_`#✨🎙️🔄✅🔍⚡]/g, '').trim();
+  if (!cleanKey || !cleanText || voiceName === 'device') {
+    return { ok: false };
+  }
+
+  const promptText = isArabic
+    ? `اقرأ الكلام التالي بنبرة مصرية طبيعية دافئة وواضحة بدون أي مقدمات أو إضافات:\n${cleanText}`
+    : `Read the following text in a warm, natural, conversational tone with no extra commentary:\n${cleanText}`;
+
+  const payload = {
+    contents: [{ parts: [{ text: promptText }] }],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: voiceName === 'Kore' ? 'Kore' : 'Orus',
+          },
+        },
+      },
+    },
+  };
+
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TTS_MODEL}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      15000
+    );
+
+    if (!res.ok) {
+      return { ok: false, status: res.status };
+    }
+
+    const data = await res.json();
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const audioPart = parts.find((p) => p?.inlineData?.data);
+    if (!audioPart?.inlineData?.data) {
+      return { ok: false };
+    }
+
+    const mime = String(audioPart.inlineData.mimeType || '');
+    const rateMatch = mime.match(/rate=(\d+)/i);
+    const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+
+    return {
+      ok: true,
+      base64: audioPart.inlineData.data,
+      sampleRate: Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 24000,
+    };
+  } catch {
+    return { ok: false };
   }
 };

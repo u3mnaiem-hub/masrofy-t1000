@@ -32,8 +32,10 @@ import {
 import {
   GEMINI_API_KEY_STORAGE,
   GEMINI_ENABLED_STORAGE,
+  GEMINI_VOICE_STORAGE,
   testGeminiApiKey,
   answerHybridQuestion,
+  synthesizeGeminiHumanVoice,
 } from '../utils/geminiHybridAssistant';
 
 export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
@@ -67,6 +69,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   const [geminiApiKey, setGeminiApiKey] = useState('');
   const [geminiDraftKey, setGeminiDraftKey] = useState('');
   const [geminiEnabled, setGeminiEnabled] = useState(true);
+  const [geminiVoice, setGeminiVoice] = useState('Orus'); // 'Orus' (male), 'Kore' (female), 'device' (offline TTS)
   const [showGeminiSetup, setShowGeminiSetup] = useState(false);
   const [showKeyText, setShowKeyText] = useState(false);
   const [geminiStatusMsg, setGeminiStatusMsg] = useState('');
@@ -78,6 +81,9 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   geminiApiKeyRef.current = geminiApiKey;
   const geminiEnabledRef = React.useRef(geminiEnabled);
   geminiEnabledRef.current = geminiEnabled;
+  const geminiVoiceRef = React.useRef(geminiVoice);
+  geminiVoiceRef.current = geminiVoice;
+  const speechTokenRef = React.useRef(0);
 
   const patientModeRef = React.useRef(patientMode);
   patientModeRef.current = patientMode;
@@ -107,6 +113,63 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     }
   };
 
+  const stopAllSpeech = () => {
+    speechTokenRef.current += 1;
+    stopSpeech();
+    try {
+      NativeModules.VoiceInputModule?.stopPcmAudio?.();
+    } catch {}
+  };
+
+  const speakWithNaturalVoice = async (text, { onDone } = {}) => {
+    const clean = String(text || '').trim();
+    if (!clean) {
+      if (typeof onDone === 'function') onDone();
+      return;
+    }
+
+    stopAllSpeech();
+    const myToken = speechTokenRef.current;
+    setIsSpeaking(true);
+
+    const finish = () => {
+      if (speechTokenRef.current !== myToken) return;
+      setIsSpeaking(false);
+      if (typeof onDone === 'function') onDone();
+    };
+
+    const canUseGeminiVoice =
+      Boolean(geminiApiKeyRef.current.trim()) &&
+      geminiEnabledRef.current &&
+      geminiVoiceRef.current !== 'device' &&
+      typeof NativeModules.VoiceInputModule?.playPcmBase64 === 'function';
+
+    if (canUseGeminiVoice) {
+      try {
+        const tts = await synthesizeGeminiHumanVoice(clean, {
+          apiKey: geminiApiKeyRef.current,
+          voiceName: geminiVoiceRef.current,
+          isArabic,
+        });
+        if (speechTokenRef.current !== myToken) return;
+        if (tts?.ok && tts.base64) {
+          const played = await NativeModules.VoiceInputModule.playPcmBase64(tts.base64, tts.sampleRate || 24000);
+          if (speechTokenRef.current !== myToken) return;
+          if (played) {
+            finish();
+            return;
+          }
+        }
+      } catch {}
+    }
+
+    if (speechTokenRef.current !== myToken) return;
+    speakText(clean, {
+      language,
+      onDone: finish,
+    });
+  };
+
   useEffect(() => {
     let unsub = () => {};
     if (visible) {
@@ -121,12 +184,16 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       Promise.all([
         AsyncStorage.getItem(GEMINI_API_KEY_STORAGE),
         AsyncStorage.getItem(GEMINI_ENABLED_STORAGE),
+        AsyncStorage.getItem(GEMINI_VOICE_STORAGE),
       ])
-        .then(([savedKey, savedEnabled]) => {
+        .then(([savedKey, savedEnabled, savedVoice]) => {
           const k = (savedKey || '').trim();
           setGeminiApiKey(k);
           setGeminiDraftKey(k);
           setGeminiEnabled(savedEnabled === null ? true : savedEnabled === 'true');
+          if (savedVoice === 'Orus' || savedVoice === 'Kore' || savedVoice === 'device') {
+            setGeminiVoice(savedVoice);
+          }
         })
         .catch(() => {});
       isVoiceInputAvailable().then((avail) => setNativeMicReady(Boolean(avail))).catch(() => setNativeMicReady(false));
@@ -152,7 +219,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       });
     } else {
       clearAutoListenTimer();
-      stopSpeech();
+      stopAllSpeech();
       stopNativeVoiceListening();
       setIsListening(false);
       setIsSpeaking(false);
@@ -160,7 +227,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     return () => {
       clearAutoListenTimer();
       unsub();
-      stopSpeech();
+      stopAllSpeech();
       stopNativeVoiceListening();
     };
   }, [visible]);
@@ -168,7 +235,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   const startMic = async () => {
     try {
       clearAutoListenTimer();
-      stopSpeech();
+      stopAllSpeech();
       setIsSpeaking(false);
       setUserQuery('');
       setIsListening(true);
@@ -207,7 +274,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
 
   const handleStopSpeaking = () => {
     clearAutoListenTimer();
-    stopSpeech();
+    stopAllSpeech();
     setIsSpeaking(false);
   };
 
@@ -358,11 +425,8 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       return;
     }
 
-    setIsSpeaking(true);
-    speakText(result.spokenText || textOut, {
-      language,
+    speakWithNaturalVoice(result.spokenText || textOut, {
       onDone: () => {
-        setIsSpeaking(false);
         if (continuousModeRef.current && visibleRef.current && nativeMicReady) {
           clearAutoListenTimer();
           autoListenTimerRef.current = setTimeout(() => {
@@ -483,18 +547,50 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                 </View>
 
                 {Boolean(geminiApiKey.trim()) && (
-                  <View style={[styles.geminiBtnRow, isArabic && { flexDirection: 'row-reverse' }]}>
-                    <TouchableOpacity style={styles.geminiSecondaryBtn} onPress={handleToggleGeminiEnabled} activeOpacity={0.8}>
-                      <Text style={styles.geminiSecondaryBtnText}>
-                        {geminiEnabled
-                          ? (isArabic ? 'إيقاف مؤقت (أوفلاين)' : 'Pause (Offline)')
-                          : (isArabic ? 'تشغيل Gemini ✨' : 'Turn ON Gemini ✨')}
-                      </Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity style={styles.geminiDeleteBtn} onPress={handleClearGeminiKey} activeOpacity={0.8}>
-                      <Text style={styles.geminiDeleteBtnText}>{isArabic ? 'حذف المفتاح' : 'Remove Key'}</Text>
-                    </TouchableOpacity>
-                  </View>
+                  <>
+                    <Text style={[styles.geminiStatusTxt, isArabic && { textAlign: 'right' }]}>
+                      {isArabic ? '🎙️ صوت الرد البشري الطبيعي (Gemini TTS):' : '🎙️ Natural Human Voice (Gemini TTS):'}
+                    </Text>
+                    <View style={[styles.geminiBtnRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                      {[
+                        { id: 'Orus', ar: 'راجل طبيعي 🎙️', en: 'Male (Orus)' },
+                        { id: 'Kore', ar: 'ست طبيعي 🎙️', en: 'Female (Kore)' },
+                        { id: 'device', ar: 'صوت الموبايل', en: 'Device' },
+                      ].map((v) => {
+                        const active = geminiVoice === v.id;
+                        return (
+                          <TouchableOpacity
+                            key={v.id}
+                            style={[
+                              styles.geminiSecondaryBtn,
+                              active && { backgroundColor: '#4F46E5', borderColor: '#4338CA' },
+                            ]}
+                            onPress={() => {
+                              setGeminiVoice(v.id);
+                              AsyncStorage.setItem(GEMINI_VOICE_STORAGE, v.id).catch(() => {});
+                            }}
+                            activeOpacity={0.8}
+                          >
+                            <Text style={[styles.geminiSecondaryBtnText, active && { color: '#FFFFFF' }]}>
+                              {isArabic ? v.ar : v.en}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                    <View style={[styles.geminiBtnRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                      <TouchableOpacity style={styles.geminiSecondaryBtn} onPress={handleToggleGeminiEnabled} activeOpacity={0.8}>
+                        <Text style={styles.geminiSecondaryBtnText}>
+                          {geminiEnabled
+                            ? (isArabic ? 'إيقاف مؤقت (أوفلاين)' : 'Pause (Offline)')
+                            : (isArabic ? 'تشغيل Gemini ✨' : 'Turn ON Gemini ✨')}
+                        </Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity style={styles.geminiDeleteBtn} onPress={handleClearGeminiKey} activeOpacity={0.8}>
+                        <Text style={styles.geminiDeleteBtnText}>{isArabic ? 'حذف المفتاح' : 'Remove Key'}</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </>
                 )}
 
                 {Boolean(geminiStatusMsg) && (
