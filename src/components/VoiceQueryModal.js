@@ -627,7 +627,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
               <View style={styles.compactMetric}>
                 <Text style={styles.compactLabel}>{isArabic ? 'المتبقي' : 'Left'}</Text>
                 <Text style={[styles.compactValue, { color: '#059669' }]}>
-                  {formatAmount(balances?.netAvailable ?? ((balances?.totalBalance || 0) - (balances?.totalCreditDebt || 0)))} {currency.symbol}
+                  {formatAmount(balances?.netAvailableAfterCards ?? balances?.netAvailable ?? 0)} {currency.symbol}
                 </Text>
               </View>
             </View>

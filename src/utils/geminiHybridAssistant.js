@@ -50,12 +50,14 @@ const discoverAvailableModels = async (cleanKey) => {
 
     const scoreModel = (name) => {
       const n = name.toLowerCase();
-      if (n === 'gemini-2.5-flash') return 100;
-      if (n === 'gemini-2.5-flash-lite') return 95;
-      if (n.includes('flash') && n.includes('2.5')) return 90;
-      if (n.includes('flash') && n.includes('3')) return 88;
-      if (n.includes('flash-latest')) return 85;
-      if (n.includes('flash') && !n.includes('exp')) return 80;
+      // Prioritize fastest low-latency Flash models first
+      if (n === 'gemini-2.5-flash-lite') return 100;
+      if (n === 'gemini-2.5-flash') return 95;
+      if (n.includes('flash-lite') && n.includes('2.5')) return 92;
+      if (n.includes('flash') && n.includes('2.5')) return 88;
+      if (n.includes('flash') && n.includes('3')) return 85;
+      if (n.includes('flash-latest')) return 82;
+      if (n.includes('flash') && !n.includes('exp')) return 78;
       if (n.includes('flash')) return 70;
       if (n.includes('pro') && !n.includes('exp')) return 50;
       return 30;
@@ -157,7 +159,9 @@ const buildPrivacySafeSnapshot = (contextData = {}) => {
   const lastArchive = (archivedMonths || [])[0] || null;
   let lastMonthTotal = null;
   if (lastArchive) {
-    if (typeof lastArchive.totalSpent === 'number') {
+    if (typeof lastArchive.realTotalSpent === 'number') {
+      lastMonthTotal = Math.round(lastArchive.realTotalSpent);
+    } else if (typeof lastArchive.totalSpent === 'number') {
       lastMonthTotal = Math.round(lastArchive.totalSpent);
     } else if (Array.isArray(lastArchive.transactions)) {
       lastMonthTotal = Math.round(
@@ -171,23 +175,53 @@ const buildPrivacySafeSnapshot = (contextData = {}) => {
     .map((m) => `${m.nameAr || m.displayName || m.name} (${m.accountType || 'account'})`)
     .filter(Boolean);
 
+  // EXACT field names from ExpenseContext.js (with fallbacks for unit-test mocks)
+  const cashAvailable = Math.round(Number(balances?.availCsh ?? 0));
+  const bankDebitAvailable = Math.round(Number(balances?.availDc ?? 0) + Number(balances?.customDebitTotalAvail ?? 0));
+  const grossLiquid = Math.round(
+    balances?.availCsh !== undefined || balances?.availDc !== undefined
+      ? cashAvailable + bankDebitAvailable
+      : Number(balances?.totalBalance || 0)
+  );
+  const creditDebt = Math.round(Number(balances?.totalCcDebt ?? balances?.totalCreditDebt ?? 0));
+  const netAvailable = Math.round(
+    Number(balances?.netAvailableAfterCards ?? balances?.netAvailable ?? (grossLiquid - creditDebt))
+  );
+  const startingBudget = Math.round(
+    Number(balances?.totalStartedWith ?? budgetStatus?.budget ?? balances?.monthlyBudget ?? 0)
+  );
+  const monthSpent = Math.round(Number(balances?.realTotalSpent || 0));
+  const budgetUsedPercent =
+    startingBudget > 0
+      ? Math.round((monthSpent / startingBudget) * 100)
+      : Math.round(Number(budgetStatus?.percentage || 0));
+
   return {
     currency: currency?.symbol || 'ج.م',
     cycleStartDate: balances?.cycleStartDate || '',
+    cycleEndDate: balances?.cycleEndDate || '',
+    daysElapsed: Number(balances?.daysElapsed || 0),
+    daysLeft: Number(balances?.daysLeft || 0),
+    avgPerDay: Math.round(Number(balances?.avgPerDay || 0)),
+    safeDailySpend: Math.round(Number(balances?.safeDailySpend || 0)),
     todayTotal: Math.round(Number(todayAndYesterdayTotals?.todayTotal || 0)),
     todayCount: Number(todayAndYesterdayTotals?.todayCount || 0),
     yesterdayTotal: Math.round(Number(todayAndYesterdayTotals?.yesterdayTotal || 0)),
     last7DaysTotal: Math.round(last7DaysTotal),
-    monthSpent: Math.round(Number(balances?.realTotalSpent || 0)),
+    monthSpent,
     monthExpenseCount: expenses.length,
     lastArchivedMonthSpent: lastMonthTotal,
-    grossLiquid: Math.round(Number(balances?.totalBalance || 0)),
-    creditDebt: Math.round(Number(balances?.totalCreditDebt || 0)),
-    netAvailable: Math.round(
-      Number(balances?.netAvailable ?? ((balances?.totalBalance || 0) - (balances?.totalCreditDebt || 0)))
-    ),
-    budgetLimit: Math.round(Number(budgetStatus?.budget || balances?.monthlyBudget || 0)),
-    budgetUsedPercent: Math.round(Number(budgetStatus?.percentage || 0)),
+    cashAvailable,
+    bankDebitAvailable,
+    grossLiquid,
+    creditDebt,
+    creditDueThisMonth: Math.round(Number(balances?.totalCcDueThisMonth || 0)),
+    creditDueNextMonth: Math.round(Number(balances?.totalCcDueNextMonth || 0)),
+    currentMonthDueDate: balances?.currentMonthDueDate || '',
+    daysUntilCurrentDue: Number(balances?.daysUntilCurrentDue || 0),
+    netAvailableAfterCards: netAvailable,
+    startingBudget,
+    budgetUsedPercent,
     categoryBreakdown,
     accountBreakdown,
     top5Expenses,
@@ -198,20 +232,26 @@ const buildPrivacySafeSnapshot = (contextData = {}) => {
 
 const buildSystemPrompt = (snapshot, isArabic) => {
   const langRule = isArabic
-    ? 'تحدث بالعامية المصرية الطبيعية الودودة والذكية كمساعد مالي شخصي حقيقي (أسلوب بشري دافئ، واضح، ومختصر في 2 إلى 4 جمل ليكون مريحاً في القراءة والنطق الصوتي).'
-    : 'Speak in warm, smart, natural conversational English as a personal financial assistant (2-4 concise sentences, voice-friendly).';
+    ? 'تحدث بالعامية المصرية الطبيعية الودودة والذكية كمساعد مالي شخصي. اجعل ردك قصيراً ومباشراً جداً (جملة أو جملتين فقط) ليكون سريعاً جداً في النطق الصوتي.'
+    : 'Speak in warm, natural English (1-2 concise sentences max for fast voice playback).';
 
   return [
     'You are Gemini, the intelligent conversational financial assistant inside "Masrofy T 1000".',
     langRule,
     'CRITICAL RULES:',
-    '1. NEVER invent or guess numbers. Use ONLY the exact pre-computed figures in USER FINANCIAL SNAPSHOT below. If data is missing (e.g., lastArchivedMonthSpent is null), state that honestly.',
-    '2. DEFAULT TO "mode": "DIRECT_REPLY" for almost all questions — including greetings, spending analysis, category totals, account totals, comparisons, top expenses, budget checks, advice, and savings coaching — writing a genuinely smart, natural, human-sounding Egyptian Arabic response in "replyAr" (and "replyEn") backed by the exact snapshot numbers!',
-    '3. ONLY use "mode": "LOCAL_ENGINE" if the user specifically asks for a granular historical lookup NOT in the snapshot (such as "آخر مرة اشتريت X كانت إمتى؟" or "عمليات يوم معين بالتفصيل" or "مصروفات أول 15 يوم مقارنة بالشهر اللي فات").',
-    '4. If the user asks to close/exit the app (e.g. "تمام اقفل البرنامج", "اقفل التطبيق"), set "mode": "CLOSE_APP".',
-    '5. Always return STRICT JSON ONLY matching this exact schema:',
+    '1. NEVER invent or guess numbers. Read ONLY the EXACT pre-computed figures in USER FINANCIAL SNAPSHOT below:',
+    '   - Total spent this month = monthSpent',
+    '   - Net remaining available liquidity after credit cards = netAvailableAfterCards (Gross liquid = grossLiquid, Cash = cashAvailable, Bank/Debit = bankDebitAvailable)',
+    '   - Credit card debt = creditDebt (Due this month = creditDueThisMonth, Due next month = creditDueNextMonth)',
+    '   - Starting monthly budget = startingBudget (Used % = budgetUsedPercent)',
+    '   - Today = todayTotal, Yesterday = yesterdayTotal, Last 7 days = last7DaysTotal',
+    '   - Category spending = categoryBreakdown, Account spending = accountBreakdown, Top 5 = top5Expenses',
+    '2. DEFAULT TO "mode": "DIRECT_REPLY" for almost all questions and write a super clear, accurate, natural Egyptian Arabic answer in "replyAr" (and "replyEn") using those exact numbers.',
+    '3. ONLY use "mode": "LOCAL_ENGINE" if the user asks for a specific historical lookup NOT in the snapshot (e.g. "آخر مرة اشتريت X كانت إمتى؟" or "عمليات امبارح بالتفصيل").',
+    '4. If the user asks to close/exit the app ("تمام اقفل البرنامج", "اقفل التطبيق"), set "mode": "CLOSE_APP".',
+    '5. Always return STRICT JSON ONLY:',
     '{"mode":"DIRECT_REPLY"|"LOCAL_ENGINE"|"CLOSE_APP","canonicalQuestionAr":"string","replyAr":"string","replyEn":"string"}',
-    `USER FINANCIAL SNAPSHOT (pre-computed real numbers, privacy-safe): ${JSON.stringify(snapshot)}`,
+    `USER FINANCIAL SNAPSHOT: ${JSON.stringify(snapshot)}`,
   ].join('\n');
 };
 
@@ -258,6 +298,7 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
   let lastError = null;
   let rateLimitError = null;
   for (const model of candidateModels) {
+    const is25Model = /2\.5/i.test(model);
     const payload = {
       ...(systemPrompt
         ? { system_instruction: { parts: [{ text: systemPrompt }] } }
@@ -265,8 +306,9 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
       contents,
       generationConfig: {
         temperature: 0.2,
-        maxOutputTokens: 1024,
+        maxOutputTokens: 512,
         responseMimeType: 'application/json',
+        ...(is25Model ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
     };
 
