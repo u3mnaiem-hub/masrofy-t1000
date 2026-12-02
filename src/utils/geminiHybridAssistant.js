@@ -80,7 +80,7 @@ const discoverAvailableModels = async (cleanKey) => {
  * Every number is calculated deterministically on-device so Gemini can converse freely in natural
  * Egyptian Arabic with 100% accurate real figures and zero math hallucination.
  */
-const buildPrivacySafeSnapshot = (contextData = {}) => {
+export const buildPrivacySafeSnapshot = (contextData = {}) => {
   const {
     transactions = [],
     archivedMonths = [],
@@ -175,6 +175,77 @@ const buildPrivacySafeSnapshot = (contextData = {}) => {
     .map((m) => `${m.nameAr || m.displayName || m.name} (${m.accountType || 'account'})`)
     .filter(Boolean);
 
+  // Per-credit-card exact breakdown (only active configured cards)
+  const pmById = {};
+  (allPaymentMethods || []).forEach((m) => {
+    pmById[m.id] = m;
+  });
+
+  const creditCardsDetails = [];
+  if (pmById.cc_ar || Number(balances?.ccArDebt || 0) > 0) {
+    creditCardsDetails.push({
+      id: 'cc_ar',
+      name: pmById.cc_ar?.nameAr || pmById.cc_ar?.displayName || 'كريدت البنك العربي (CC AR)',
+      totalDebt: Math.round(Number(balances?.ccArDebt || 0)),
+      dueThisMonth: Math.round(Number(balances?.ccArDueThisMonth || 0)),
+      dueNextMonth: Math.round(Number(balances?.ccArDueNextMonth || 0)),
+      purchasesThisCycle: Math.round(Number(balances?.ccArPurchases || 0)),
+      paidThisCycle: Math.round(Number(balances?.ccArPaid || 0)),
+    });
+  }
+  if (pmById.cc_ca || Number(balances?.ccCaDebt || 0) > 0) {
+    creditCardsDetails.push({
+      id: 'cc_ca',
+      name: pmById.cc_ca?.nameAr || pmById.cc_ca?.displayName || 'كريدت كريدي أجريكول (CC CA)',
+      totalDebt: Math.round(Number(balances?.ccCaDebt || 0)),
+      dueThisMonth: Math.round(Number(balances?.ccCaDueThisMonth || 0)),
+      dueNextMonth: Math.round(Number(balances?.ccCaDueNextMonth || 0)),
+      purchasesThisCycle: Math.round(Number(balances?.ccCaPurchases || 0)),
+      paidThisCycle: Math.round(Number(balances?.ccCaPaid || 0)),
+    });
+  }
+  (balances?.customCreditCardsSummary || []).forEach((c) => {
+    creditCardsDetails.push({
+      id: c.id,
+      name: c.bankName || pmById[c.id]?.nameAr || c.id,
+      totalDebt: Math.round(Number(c.debt || 0)),
+      dueThisMonth: Math.round(Number(c.dueThisMonth || 0)),
+      dueNextMonth: Math.round(Number(c.dueNextMonth || 0)),
+      purchasesThisCycle: Math.round(Number(c.purchases || 0)),
+      paidThisCycle: Math.round(Number(c.paid || 0)),
+    });
+  });
+
+  // Per-debit/cash account exact balances
+  const debitAccountsDetails = [
+    {
+      id: 'csh',
+      name: pmById.csh?.nameAr || 'كاش (نقدي)',
+      availableBalance: Math.round(Number(balances?.availCsh ?? 0)),
+    },
+  ];
+  if (pmById.dc || Number(balances?.availDc || 0) !== 0) {
+    debitAccountsDetails.push({
+      id: 'dc',
+      name: pmById.dc?.nameAr || pmById.dc?.displayName || 'الحساب البنكي / ميزة',
+      availableBalance: Math.round(Number(balances?.availDc ?? 0)),
+    });
+  }
+  (balances?.customDebitCardsSummary || []).forEach((d) => {
+    debitAccountsDetails.push({
+      id: d.id,
+      name: d.bankName || pmById[d.id]?.nameAr || d.id,
+      availableBalance: Math.round(Number(d.avail ?? 0)),
+    });
+  });
+
+  const archivedMonthsSummary = (archivedMonths || []).slice(0, 6).map((m) => ({
+    cycleStartDate: m.cycleStartDate || '',
+    cycleEndDate: m.cycleEndDate || '',
+    realTotalSpent: Math.round(Number(m.realTotalSpent ?? m.totalSpent ?? 0)),
+    netAvailableAfterCards: Math.round(Number(m.netAvailableAfterCards ?? 0)),
+  }));
+
   // EXACT field names from ExpenseContext.js (with fallbacks for unit-test mocks)
   const cashAvailable = Math.round(Number(balances?.availCsh ?? 0));
   const bankDebitAvailable = Math.round(Number(balances?.availDc ?? 0) + Number(balances?.customDebitTotalAvail ?? 0));
@@ -211,6 +282,7 @@ const buildPrivacySafeSnapshot = (contextData = {}) => {
     monthSpent,
     monthExpenseCount: expenses.length,
     lastArchivedMonthSpent: lastMonthTotal,
+    archivedMonthsSummary,
     cashAvailable,
     bankDebitAvailable,
     grossLiquid,
@@ -219,6 +291,8 @@ const buildPrivacySafeSnapshot = (contextData = {}) => {
     creditDueNextMonth: Math.round(Number(balances?.totalCcDueNextMonth || 0)),
     currentMonthDueDate: balances?.currentMonthDueDate || '',
     daysUntilCurrentDue: Number(balances?.daysUntilCurrentDue || 0),
+    creditCardsDetails,
+    debitAccountsDetails,
     netAvailableAfterCards: netAvailable,
     startingBudget,
     budgetUsedPercent,
@@ -242,14 +316,21 @@ const buildSystemPrompt = (snapshot, isArabic) => {
     '1. NEVER invent or guess numbers. Read ONLY the EXACT pre-computed figures in USER FINANCIAL SNAPSHOT below:',
     '   - Total spent this month = monthSpent',
     '   - Net remaining available liquidity after credit cards = netAvailableAfterCards (Gross liquid = grossLiquid, Cash = cashAvailable, Bank/Debit = bankDebitAvailable)',
-    '   - Credit card debt = creditDebt (Due this month = creditDueThisMonth, Due next month = creditDueNextMonth)',
+    '   - Credit card total debt = creditDebt (Due this month = creditDueThisMonth before currentMonthDueDate, Due next month = creditDueNextMonth)',
+    '   - Per-credit-card exact details = creditCardsDetails (each card has name, totalDebt, dueThisMonth, dueNextMonth, purchasesThisCycle, paidThisCycle)',
+    '   - Per-debit/cash account balances = debitAccountsDetails (each account has name, availableBalance)',
     '   - Starting monthly budget = startingBudget (Used % = budgetUsedPercent)',
     '   - Today = todayTotal, Yesterday = yesterdayTotal, Last 7 days = last7DaysTotal',
-    '   - Category spending = categoryBreakdown, Account spending = accountBreakdown, Top 5 = top5Expenses',
-    '2. DEFAULT TO "mode": "DIRECT_REPLY" for almost all questions and write a super clear, accurate, natural Egyptian Arabic answer in "replyAr" (and "replyEn") using those exact numbers.',
-    '3. ONLY use "mode": "LOCAL_ENGINE" if the user asks for a specific historical lookup NOT in the snapshot (e.g. "آخر مرة اشتريت X كانت إمتى؟" or "عمليات امبارح بالتفصيل").',
-    '4. If the user asks to close/exit the app ("تمام اقفل البرنامج", "اقفل التطبيق"), set "mode": "CLOSE_APP".',
-    '5. Always return STRICT JSON ONLY:',
+    '   - Category spending = categoryBreakdown, Account spending = accountBreakdown, Top 5 = top5Expenses, Archived months = archivedMonthsSummary',
+    '2. AMBIGUOUS CARD/ACCOUNT CLARIFICATION RULE (VERY IMPORTANT):',
+    '   - If the user asks about "الكارت" / "الفيزا" / "ديون الكارت" / "مستحق الكارت" / "رصيد الحساب" WITHOUT naming which specific card/account, AND there are multiple cards in creditCardsDetails (length > 1) or multiple bank accounts in debitAccountsDetails:',
+    '     ASK FIRST which specific card/account they mean, listing the EXACT real names from creditCardsDetails / debitAccountsDetails (e.g. "تقصد أنهي كارت بالظبط: البنك العربي ولا كريدي أجريكول؟ ولا عايز إجمالي الكروت كلها؟").',
+    '   - When the user names a specific card/account (or replies in the next turn with its name), give that exact card\'s totalDebt, dueThisMonth, dueNextMonth, and due date!',
+    '   - Only give the combined total across all cards if the user explicitly says "كل الكروت" / "إجمالي الكروت" / "الكل".',
+    '3. DEFAULT TO "mode": "DIRECT_REPLY" for almost all questions and write a super clear, accurate, natural Egyptian Arabic answer in "replyAr" (and "replyEn") using those exact numbers.',
+    '4. ONLY use "mode": "LOCAL_ENGINE" if the user asks for a specific historical lookup NOT in the snapshot (e.g. "آخر مرة اشتريت X كانت إمتى؟" or "عمليات امبارح بالتفصيل").',
+    '5. If the user asks to close/exit the app ("تمام اقفل البرنامج", "اقفل التطبيق"), set "mode": "CLOSE_APP".',
+    '6. Always return STRICT JSON ONLY:',
     '{"mode":"DIRECT_REPLY"|"LOCAL_ENGINE"|"CLOSE_APP","canonicalQuestionAr":"string","replyAr":"string","replyEn":"string"}',
     `USER FINANCIAL SNAPSHOT: ${JSON.stringify(snapshot)}`,
   ].join('\n');

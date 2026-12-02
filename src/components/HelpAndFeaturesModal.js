@@ -422,7 +422,15 @@ export const HelpAndFeaturesModal = ({ visible, onClose, initialTab = 'help' }) 
                 ]}
               >
                 <Text style={[styles.stepTitle, { color: isDarkMode ? themeColors.primary : '#0F766E', textAlign: 'right', marginBottom: 6 }]}>
-                  🎙️ عبارات يمكنك قولها أو كتابتها للمساعد الصوتي (T 1000):
+                  🎙️ المساعد المالي الذكي (Masrofy T 1000 — أوفلاين + Gemini ✨):
+                </Text>
+                <Text style={[styles.stepDesc, { textAlign: 'right', lineHeight: 20, marginBottom: 10 }, isDarkMode && { color: themeColors.textSecondary }]}>
+                  {[
+                    '• زر المايك العائم الكبير: اضغط عليه من الشاشة الرئيسية لفتح المساعد فوراً، ويمكنك تغيير لونه ودرجة شفافيته من «الإعدادات ← لون وشفافية زر المايك العائم».',
+                    '• الذكاء الهجين (Gemini ✨): اضغط «Gemini ✨» أعلى شاشة المساعد وأضف مفتاحك المجاني من Google AI Studio لفهم العامية المصرية بطلاقة + صوت بشري طبيعي (راجل Orus أو ست Kore)، مع رجوع تلقائي للأوفلاين بدون إنترنت.',
+                    '• دقة الحسابات والخصوصية: كل الأرصدة والمديونيات محسوبة محلياً بدقة 100% بدون إرسال ملاحظاتك الخاصة، وعند السؤال عن «الكارت» بدون اسم يسألك المساعد أولاً أي كارت تقصد بأسماء كروتك الفعلية.',
+                    '• عبارات يمكنك قولها أو كتابتها:',
+                  ].join('\n')}
                 </Text>
                 <Text style={[styles.stepDesc, { textAlign: 'right', lineHeight: 22 }, isDarkMode && { color: themeColors.textSecondary }]}>
                   {[
@@ -452,6 +460,8 @@ export const HelpAndFeaturesModal = ({ visible, onClose, initialTab = 'help' }) 
                     '• إيه البنود اللي صرفت عليها أكتر من المعتاد؟',
                     '• صرفت كام كاش النهارده؟',
                     '• صرفت كام بالكريدت كارد؟',
+                    '• ديون الكارت كام؟ / مستحق عليا كام في كارت البنك العربي؟',
+                    '• إجمالي ديون كل الكروت كام وإمتى ميعاد السداد؟',
                     '• إجمالي مشترياتي بفيزا البنك كام؟',
                     '• استخدمت أنهي كارت أكتر الشهر ده؟',
                     '• كام دفعت من الحساب البنكي؟',

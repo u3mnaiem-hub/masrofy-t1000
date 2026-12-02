@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { answerHybridQuestion } from '../src/utils/geminiHybridAssistant.js';
+import { answerHybridQuestion, buildPrivacySafeSnapshot } from '../src/utils/geminiHybridAssistant.js';
 import { createConversationState } from '../src/utils/smartFinancialQuery.js';
 
 const baseCtx = {
@@ -150,4 +150,65 @@ test('5. Graceful offline fallback when Gemini network request fails', async () 
   } finally {
     global.fetch = origFetch;
   }
+});
+
+test('6. buildPrivacySafeSnapshot reads exact ExpenseContext fields including per-card credit & debit details', () => {
+  const realExpenseContextMock = {
+    ...baseCtx,
+    balances: {
+      cycleStartDate: '2026-11-20',
+      cycleEndDate: '2026-12-20',
+      availCsh: 2000,
+      availDc: 8000,
+      customDebitTotalAvail: 1500,
+      ccArDebt: 1200,
+      ccArDueThisMonth: 700,
+      ccArDueNextMonth: 500,
+      ccArPurchases: 1200,
+      ccArPaid: 0,
+      ccCaDebt: 900,
+      ccCaDueThisMonth: 400,
+      ccCaDueNextMonth: 500,
+      ccCaPurchases: 900,
+      ccCaPaid: 0,
+      customCreditCardsSummary: [
+        { id: 'cc_cib', bankName: 'كريدت CIB', debt: 500, dueThisMonth: 200, dueNextMonth: 300, purchases: 500, paid: 0 },
+      ],
+      customDebitCardsSummary: [
+        { id: 'dc_qnb', bankName: 'حساب QNB', avail: 1500 },
+      ],
+      totalCcDebt: 2600,
+      totalCcDueThisMonth: 1300,
+      totalCcDueNextMonth: 1300,
+      currentMonthDueDate: '2026-12-25',
+      daysUntilCurrentDue: 23,
+      netAvailableAfterCards: 8900,
+      totalStartedWith: 15000,
+      realTotalSpent: 3500,
+      daysElapsed: 7,
+      daysLeft: 23,
+      avgPerDay: 500,
+      safeDailySpend: 387,
+    },
+    allPaymentMethods: [
+      { id: 'csh', nameAr: 'كاش', accountType: 'cash' },
+      { id: 'dc', nameAr: 'البنك الأهلي', accountType: 'debit' },
+      { id: 'cc_ar', nameAr: 'كريدت البنك العربي', accountType: 'credit' },
+      { id: 'cc_ca', nameAr: 'كريدت كريدي أجريكول', accountType: 'credit' },
+      { id: 'cc_cib', nameAr: 'كريدت CIB', accountType: 'credit' },
+    ],
+  };
+
+  const snap = buildPrivacySafeSnapshot(realExpenseContextMock);
+  assert.equal(snap.cashAvailable, 2000);
+  assert.equal(snap.bankDebitAvailable, 9500);
+  assert.equal(snap.grossLiquid, 11500);
+  assert.equal(snap.creditDebt, 2600);
+  assert.equal(snap.netAvailableAfterCards, 8900);
+  assert.equal(snap.startingBudget, 15000);
+  assert.equal(snap.creditCardsDetails.length, 3);
+  assert.equal(snap.creditCardsDetails[0].totalDebt, 1200);
+  assert.equal(snap.creditCardsDetails[1].totalDebt, 900);
+  assert.equal(snap.creditCardsDetails[2].totalDebt, 500);
+  assert.equal(snap.debitAccountsDetails.length, 3);
 });

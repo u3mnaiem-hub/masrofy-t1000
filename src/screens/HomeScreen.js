@@ -984,18 +984,22 @@ export const HomeScreen = ({ onNavigateToHistory, onNavigateToSettings, external
             </ScrollView>
           </View>
         </Modal>
-        {/* Big Floating Mic FAB — Direct 1-Tap Access to Masrofy T 1000 Voice Assistant */}
+        {/* Big Translucent Floating Mic FAB — Customizable Color & Opacity from Settings */}
         <TouchableOpacity
           style={[
             styles.floatingVoiceFab,
             SHADOWS.medium,
             isArabic ? { left: 16 } : { right: 16 },
+            {
+              backgroundColor: alertPrefs?.micFabColor || '#4F46E5',
+              opacity: typeof alertPrefs?.micFabOpacity === 'number' ? alertPrefs.micFabOpacity : 0.72,
+            },
           ]}
           onPress={() => setVoiceQueryVisible(true)}
           activeOpacity={0.85}
           accessibilityLabel={isArabic ? 'افتح المساعد الصوتي T 1000' : 'Open T 1000 Voice Assistant'}
         >
-          <MaterialCommunityIcons name="microphone" size={30} color="#FFFFFF" />
+          <MaterialCommunityIcons name="microphone" size={34} color="#FFFFFF" />
         </TouchableOpacity>
 
         {/* Voice Query Assistant Modal (Today & Yesterday Expenses) */}
@@ -1421,12 +1425,12 @@ const styles = StyleSheet.create({
   floatingVoiceFab: {
     position: 'absolute',
     bottom: 20,
-    width: 62,
-    height: 62,
-    borderRadius: 31,
+    width: 72,
+    height: 72,
+    borderRadius: 36,
     backgroundColor: '#4F46E5',
     borderWidth: 2.5,
-    borderColor: '#C7D2FE',
+    borderColor: 'rgba(255, 255, 255, 0.85)',
     alignItems: 'center',
     justifyContent: 'center',
     elevation: 10,
