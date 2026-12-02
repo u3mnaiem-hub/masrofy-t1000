@@ -71,11 +71,14 @@ const discoverAvailableModels = async (cleanKey) => {
 };
 
 /**
- * Builds a compact, privacy-safe aggregate snapshot (NO transaction notes, NO card/account numbers).
- * Used only to ground Gemini's natural Egyptian Arabic phrasing in real numbers.
+ * Builds a rich, privacy-safe pre-computed financial summary (NO transaction notes, NO card/account numbers).
+ * Every number is calculated deterministically on-device so Gemini can converse freely in natural
+ * Egyptian Arabic with 100% accurate real figures and zero math hallucination.
  */
 const buildPrivacySafeSnapshot = (contextData = {}) => {
   const {
+    transactions = [],
+    archivedMonths = [],
     balances = {},
     allExpenseCategories = [],
     allPaymentMethods = [],
@@ -84,6 +87,82 @@ const buildPrivacySafeSnapshot = (contextData = {}) => {
     todayAndYesterdayTotals = {},
   } = contextData;
 
+  const catMap = {};
+  (allExpenseCategories || []).forEach((c) => {
+    catMap[c.id] = c.nameAr || c.name || c.id;
+  });
+
+  const pmMap = {};
+  (allPaymentMethods || []).forEach((m) => {
+    pmMap[m.id] = m.nameAr || m.displayName || m.name || m.id;
+  });
+
+  const isRealExpense = (t) =>
+    t &&
+    t.type === 'expense' &&
+    t.categoryId !== 'switch' &&
+    t.categoryId !== 'cc_pyd' &&
+    t.categoryId !== 'transfer';
+
+  const expenses = (transactions || []).filter(isRealExpense);
+
+  // Category totals (this fiscal cycle)
+  const catTotals = {};
+  const pmTotals = {};
+  const nowDate = new Date();
+  const sevenDaysAgo = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 6);
+  let last7DaysTotal = 0;
+
+  expenses.forEach((t) => {
+    const amt = parseFloat(t.amount) || 0;
+    const catName = catMap[t.categoryId] || t.categoryId || 'أخرى';
+    if (!catTotals[catName]) catTotals[catName] = { total: 0, count: 0 };
+    catTotals[catName].total += amt;
+    catTotals[catName].count += 1;
+
+    const pmName = pmMap[t.paymentMethod] || t.paymentMethod || 'كاش';
+    if (!pmTotals[pmName]) pmTotals[pmName] = { total: 0, count: 0 };
+    pmTotals[pmName].total += amt;
+    pmTotals[pmName].count += 1;
+
+    if (t.date) {
+      const d = new Date(`${t.date}T12:00:00`);
+      if (!Number.isNaN(d.getTime()) && d >= sevenDaysAgo) {
+        last7DaysTotal += amt;
+      }
+    }
+  });
+
+  const categoryBreakdown = Object.entries(catTotals)
+    .map(([name, info]) => ({ name, total: Math.round(info.total), count: info.count }))
+    .sort((a, b) => b.total - a.total);
+
+  const accountBreakdown = Object.entries(pmTotals)
+    .map(([name, info]) => ({ name, total: Math.round(info.total), count: info.count }))
+    .sort((a, b) => b.total - a.total);
+
+  const top5Expenses = [...expenses]
+    .sort((a, b) => (parseFloat(b.amount) || 0) - (parseFloat(a.amount) || 0))
+    .slice(0, 5)
+    .map((t) => ({
+      amount: Math.round(parseFloat(t.amount) || 0),
+      category: catMap[t.categoryId] || t.categoryId,
+      account: pmMap[t.paymentMethod] || t.paymentMethod,
+      date: t.date,
+    }));
+
+  const lastArchive = (archivedMonths || [])[0] || null;
+  let lastMonthTotal = null;
+  if (lastArchive) {
+    if (typeof lastArchive.totalSpent === 'number') {
+      lastMonthTotal = Math.round(lastArchive.totalSpent);
+    } else if (Array.isArray(lastArchive.transactions)) {
+      lastMonthTotal = Math.round(
+        lastArchive.transactions.filter(isRealExpense).reduce((s, t) => s + (parseFloat(t.amount) || 0), 0)
+      );
+    }
+  }
+
   const categories = (allExpenseCategories || []).map((c) => c.nameAr || c.name).filter(Boolean);
   const accounts = (allPaymentMethods || [])
     .map((m) => `${m.nameAr || m.displayName || m.name} (${m.accountType || 'account'})`)
@@ -91,35 +170,45 @@ const buildPrivacySafeSnapshot = (contextData = {}) => {
 
   return {
     currency: currency?.symbol || 'ج.م',
-    todayTotal: Number(todayAndYesterdayTotals?.todayTotal || 0),
-    yesterdayTotal: Number(todayAndYesterdayTotals?.yesterdayTotal || 0),
-    monthSpent: Number(balances?.realTotalSpent || 0),
-    grossLiquid: Number(balances?.totalBalance || 0),
-    creditDebt: Number(balances?.totalCreditDebt || 0),
-    netAvailable: Number(balances?.netAvailable ?? ((balances?.totalBalance || 0) - (balances?.totalCreditDebt || 0))),
-    budgetLimit: Number(budgetStatus?.budget || balances?.monthlyBudget || 0),
-    budgetUsedPercent: Number(budgetStatus?.percentage || 0),
-    categories,
-    accounts,
+    cycleStartDate: balances?.cycleStartDate || '',
+    todayTotal: Math.round(Number(todayAndYesterdayTotals?.todayTotal || 0)),
+    todayCount: Number(todayAndYesterdayTotals?.todayCount || 0),
+    yesterdayTotal: Math.round(Number(todayAndYesterdayTotals?.yesterdayTotal || 0)),
+    last7DaysTotal: Math.round(last7DaysTotal),
+    monthSpent: Math.round(Number(balances?.realTotalSpent || 0)),
+    monthExpenseCount: expenses.length,
+    lastArchivedMonthSpent: lastMonthTotal,
+    grossLiquid: Math.round(Number(balances?.totalBalance || 0)),
+    creditDebt: Math.round(Number(balances?.totalCreditDebt || 0)),
+    netAvailable: Math.round(
+      Number(balances?.netAvailable ?? ((balances?.totalBalance || 0) - (balances?.totalCreditDebt || 0)))
+    ),
+    budgetLimit: Math.round(Number(budgetStatus?.budget || balances?.monthlyBudget || 0)),
+    budgetUsedPercent: Math.round(Number(budgetStatus?.percentage || 0)),
+    categoryBreakdown,
+    accountBreakdown,
+    top5Expenses,
+    allCategories: categories,
+    allAccounts: accounts,
   };
 };
 
 const buildSystemPrompt = (snapshot, isArabic) => {
   const langRule = isArabic
-    ? 'أجب بالعامية المصرية الطبيعية الودودة والمختصرة (جملتين أو ثلاث كحد أقصى لتكون مريحة عند قراءتها بالصوت).'
-    : 'Reply in brief, friendly, natural English (2-3 sentences max, voice-friendly).';
+    ? 'تحدث بالعامية المصرية الطبيعية الودودة والذكية كمساعد مالي شخصي حقيقي (أسلوب بشري دافئ، واضح، ومختصر في 2 إلى 4 جمل ليكون مريحاً في القراءة والنطق الصوتي).'
+    : 'Speak in warm, smart, natural conversational English as a personal financial assistant (2-4 concise sentences, voice-friendly).';
 
   return [
-    'You are the conversational intelligence layer inside "Masrofy T 1000", a personal finance app.',
+    'You are Gemini, the intelligent conversational financial assistant inside "Masrofy T 1000".',
     langRule,
     'CRITICAL RULES:',
-    '1. NEVER invent transactions or fabricate numbers. You only have the aggregate snapshot below.',
-    '2. If the user asks a specific financial query that requires querying individual transactions, dates, categories, cards, comparisons, or projections (like "صرفت كام على الأكل؟", "آخر مرة حطيت بنزين إمتى؟", "قارن الشهر ده باللي فات", "أكبر 5 عمليات", "صرفت كام بالكريدت؟", "هل أقدر أوفر 2000 جنيه؟"), set "mode": "LOCAL_ENGINE" and translate their colloquial Egyptian Arabic speech into a clean canonical Egyptian Arabic question in "canonicalQuestionAr" using the user\'s EXACT category/account names from the snapshot.',
-    '3. If the user asks to close/exit the app (e.g. "تمام اقفل البرنامج", "اقفل التطبيق", "خلاص اقفل"), set "mode": "CLOSE_APP".',
-    '4. If the user asks general financial advice, greets you, chats casually, or asks a broad question answerable directly from the aggregate snapshot (today/yesterday/month total, remaining liquidity, credit debt, budget %), set "mode": "DIRECT_REPLY" and write a warm, concise reply in "replyAr" and "replyEn".',
-    '5. Always return STRICT JSON ONLY matching this schema:',
-    '{"mode":"LOCAL_ENGINE"|"DIRECT_REPLY"|"CLOSE_APP","canonicalQuestionAr":"string","replyAr":"string","replyEn":"string"}',
-    `USER AGGREGATE SNAPSHOT (privacy-safe, no notes): ${JSON.stringify(snapshot)}`,
+    '1. NEVER invent or guess numbers. Use ONLY the exact pre-computed figures in USER FINANCIAL SNAPSHOT below. If data is missing (e.g., lastArchivedMonthSpent is null), state that honestly.',
+    '2. DEFAULT TO "mode": "DIRECT_REPLY" for almost all questions — including greetings, spending analysis, category totals, account totals, comparisons, top expenses, budget checks, advice, and savings coaching — writing a genuinely smart, natural, human-sounding Egyptian Arabic response in "replyAr" (and "replyEn") backed by the exact snapshot numbers!',
+    '3. ONLY use "mode": "LOCAL_ENGINE" if the user specifically asks for a granular historical lookup NOT in the snapshot (such as "آخر مرة اشتريت X كانت إمتى؟" or "عمليات يوم معين بالتفصيل" or "مصروفات أول 15 يوم مقارنة بالشهر اللي فات").',
+    '4. If the user asks to close/exit the app (e.g. "تمام اقفل البرنامج", "اقفل التطبيق"), set "mode": "CLOSE_APP".',
+    '5. Always return STRICT JSON ONLY matching this exact schema:',
+    '{"mode":"DIRECT_REPLY"|"LOCAL_ENGINE"|"CLOSE_APP","canonicalQuestionAr":"string","replyAr":"string","replyEn":"string"}',
+    `USER FINANCIAL SNAPSHOT (pre-computed real numbers, privacy-safe): ${JSON.stringify(snapshot)}`,
   ].join('\n');
 };
 

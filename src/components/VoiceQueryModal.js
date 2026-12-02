@@ -512,70 +512,46 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                 </Text>
               </View>
             )}
-            {/* Today's Expense Card */}
-            <View style={[styles.statCard, { borderColor: '#3B82F6', backgroundColor: '#EFF6FF' }]}>
-              <View style={[styles.cardHeader, isArabic && { flexDirection: 'row-reverse' }]}>
-                <View style={[styles.iconCircle, { backgroundColor: '#DBEAFE' }]}>
-                  <MaterialCommunityIcons name="calendar-today" size={22} color="#1D4ED8" />
-                </View>
-                <View style={[{ flex: 1 }, isArabic ? { alignItems: 'flex-end', marginRight: 10 } : { marginLeft: 10 }]}>
-                  <Text style={styles.cardPeriodTitle}>
-                    {isArabic ? 'إجمالي مصروف اليوم (Today)' : "Today's Total Expense"}
-                  </Text>
-                  <Text style={styles.cardDateSub}>{todayStr}</Text>
-                </View>
-                <TouchableOpacity onPress={speakToday} style={styles.speakerBtn} activeOpacity={0.7}>
-                  <MaterialCommunityIcons name="volume-high" size={20} color="#1D4ED8" />
-                </TouchableOpacity>
+            {/* Compact 1-Line Live Summary Strip */}
+            <View style={[styles.compactStrip, isArabic && { flexDirection: 'row-reverse' }]}>
+              <TouchableOpacity style={styles.compactMetric} onPress={speakToday} activeOpacity={0.75}>
+                <Text style={styles.compactLabel}>{isArabic ? 'اليوم' : 'Today'}</Text>
+                <Text style={[styles.compactValue, { color: '#1D4ED8' }]}>
+                  {formatAmount(todayTotal)} {currency.symbol}
+                </Text>
+              </TouchableOpacity>
+              <View style={styles.compactDivider} />
+              <View style={styles.compactMetric}>
+                <Text style={styles.compactLabel}>{isArabic ? 'الشهر' : 'Month'}</Text>
+                <Text style={[styles.compactValue, { color: '#7C3AED' }]}>
+                  {formatAmount(balances?.realTotalSpent || 0)} {currency.symbol}
+                </Text>
               </View>
-
-              <View style={[styles.amountRow, isArabic && { flexDirection: 'row-reverse' }]}>
-                <Text style={[styles.amountNumber, { color: '#1D4ED8' }]}>{formatAmount(todayTotal)}</Text>
-                <Text style={styles.amountCurrency}> {currency.symbol}</Text>
-                <Text style={styles.txCountBadge}>
-                  {isArabic ? `(${todayCount} معاملة)` : `(${todayCount} txs)`}
+              <View style={styles.compactDivider} />
+              <View style={styles.compactMetric}>
+                <Text style={styles.compactLabel}>{isArabic ? 'المتبقي' : 'Left'}</Text>
+                <Text style={[styles.compactValue, { color: '#059669' }]}>
+                  {formatAmount(balances?.netAvailable ?? ((balances?.totalBalance || 0) - (balances?.totalCreditDebt || 0)))} {currency.symbol}
                 </Text>
               </View>
             </View>
 
-            {/* Yesterday's Expense Card */}
-            <View style={[styles.statCard, { borderColor: '#8B5CF6', backgroundColor: '#F5F3FF' }]}>
-              <View style={[styles.cardHeader, isArabic && { flexDirection: 'row-reverse' }]}>
-                <View style={[styles.iconCircle, { backgroundColor: '#EDE9FE' }]}>
-                  <MaterialCommunityIcons name="history" size={22} color="#6D28D9" />
-                </View>
-                <View style={[{ flex: 1 }, isArabic ? { alignItems: 'flex-end', marginRight: 10 } : { marginLeft: 10 }]}>
-                  <Text style={styles.cardPeriodTitle}>
-                    {isArabic ? 'إجمالي مصروف أمس (Yesterday)' : "Yesterday's Total Expense"}
-                  </Text>
-                  <Text style={styles.cardDateSub}>{yesterdayStr}</Text>
-                </View>
-                <TouchableOpacity onPress={speakYesterday} style={styles.speakerBtn} activeOpacity={0.7}>
-                  <MaterialCommunityIcons name="volume-high" size={20} color="#6D28D9" />
-                </TouchableOpacity>
-              </View>
-
-              <View style={[styles.amountRow, isArabic && { flexDirection: 'row-reverse' }]}>
-                <Text style={[styles.amountNumber, { color: '#6D28D9' }]}>{formatAmount(yesterdayTotal)}</Text>
-                <Text style={styles.amountCurrency}> {currency.symbol}</Text>
-                <Text style={styles.txCountBadge}>
-                  {isArabic ? `(${yesterdayCount} معاملة)` : `(${yesterdayCount} txs)`}
-                </Text>
-              </View>
-            </View>
-
-            {/* Multi-turn Conversation Feed */}
+            {/* Multi-turn Gemini Chat Feed */}
             {convState.history && convState.history.length > 0 ? (
-              <View style={{ marginBottom: 14, gap: 8 }}>
+              <View style={{ marginBottom: 14, gap: 10 }}>
                 <View style={{ flexDirection: isArabic ? 'row-reverse' : 'row', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Text style={{ fontSize: 12, fontWeight: '800', color: COLORS.textSecondary }}>
-                    {isArabic ? 'المحادثة الحالية 💬' : 'Current Conversation 💬'}
+                    {isGeminiActive
+                      ? (isArabic ? 'محادثة Gemini الذكية ✨' : 'Gemini Smart Chat ✨')
+                      : (isArabic ? 'المحادثة الحالية 💬' : 'Current Conversation 💬')}
                   </Text>
                   <TouchableOpacity
                     onPress={() => {
                       stopSpeech();
+                      setIsSpeaking(false);
                       setConvState(createConversationState());
                       setResponseMsg('');
+                      setLastAnswerSource('');
                     }}
                     style={{ paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8, backgroundColor: '#F1F5F9', borderWidth: 1, borderColor: '#CBD5E1' }}
                   >
@@ -586,6 +562,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                 </View>
                 {convState.history.map((turn, idx) => {
                   const isUser = turn.role === 'user';
+                  const isLastAssistant = !isUser && idx === convState.history.length - 1;
                   return (
                     <View
                       key={idx}
@@ -593,202 +570,81 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                         alignSelf: isUser
                           ? (isArabic ? 'flex-start' : 'flex-end')
                           : (isArabic ? 'flex-end' : 'flex-start'),
-                        maxWidth: '90%',
-                        paddingHorizontal: 12,
-                        paddingVertical: 9,
-                        borderRadius: 14,
-                        backgroundColor: isUser ? '#1E3A5F' : '#ECFDF5',
+                        maxWidth: '92%',
+                        paddingHorizontal: 13,
+                        paddingVertical: 10,
+                        borderRadius: 16,
+                        backgroundColor: isUser ? '#1E3A5F' : (isGeminiActive ? '#EEF2FF' : '#ECFDF5'),
                         borderWidth: 1,
-                        borderColor: isUser ? '#2C4E7E' : '#A7F3D0',
+                        borderColor: isUser ? '#2C4E7E' : (isGeminiActive ? '#C7D2FE' : '#A7F3D0'),
                       }}
                     >
                       <Text
                         style={{
-                          fontSize: 13,
-                          fontWeight: isUser ? '700' : '800',
-                          color: isUser ? '#FFFFFF' : '#065F46',
+                          fontSize: 13.5,
+                          fontWeight: isUser ? '700' : '700',
+                          color: isUser ? '#FFFFFF' : (isGeminiActive ? '#1E1B4B' : '#065F46'),
                           textAlign: isArabic ? 'right' : 'left',
-                          lineHeight: 20,
+                          lineHeight: 21,
                         }}
                       >
                         {turn.text}
                       </Text>
+                      {isLastAssistant && Boolean(lastAnswerSource) && (
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            fontWeight: '700',
+                            color: lastAnswerSource.startsWith('gemini') ? '#4F46E5' : '#64748B',
+                            textAlign: isArabic ? 'right' : 'left',
+                            marginTop: 5,
+                          }}
+                        >
+                          {lastAnswerSource === 'gemini'
+                            ? '✨ Gemini'
+                            : lastAnswerSource === 'gemini+local'
+                              ? '✨ Gemini + حساب محلي دقيق'
+                              : (isArabic ? '⚡ أوفلاين محلي' : '⚡ Local Offline')}
+                        </Text>
+                      )}
                     </View>
                   );
                 })}
               </View>
-            ) : responseMsg ? (
-              <View style={styles.responseBox}>
-                <MaterialCommunityIcons name="bullhorn-outline" size={18} color="#059669" />
-                <Text style={styles.responseTxt}>{responseMsg}</Text>
-              </View>
-            ) : null}
-
-            {/* Interactive Voice Question Box */}
-            <View style={styles.queryBox}>
-              <Text style={[styles.queryBoxTitle, isArabic && { textAlign: 'right' }]}>
-                {isArabic ? 'اسأل المساعد صوتياً أو كتابةً:' : 'Ask the Assistant:'}
-              </Text>
-
-              {/* Patience & Continuous Conversation Toggles */}
-              {nativeMicReady && (
-                <View style={[styles.modeTogglesRow, isArabic && { flexDirection: 'row-reverse' }]}>
-                  <TouchableOpacity
-                    style={[styles.modeToggleChip, patientMode && styles.modeToggleChipActive]}
-                    onPress={() => setPatientMode((prev) => !prev)}
-                    activeOpacity={0.75}
-                  >
-                    <MaterialCommunityIcons
-                      name={patientMode ? 'timer-sand-complete' : 'timer-outline'}
-                      size={15}
-                      color={patientMode ? '#FFFFFF' : '#334155'}
-                    />
-                    <Text style={[styles.modeToggleText, patientMode && styles.modeToggleTextActive]}>
-                      {isArabic
-                        ? (patientMode ? 'صبر طويل (حتى تضغط إرسال) ✓' : 'إرسال تلقائي (5 ثوانٍ)')
-                        : (patientMode ? 'Patient Mode (Manual Send) ✓' : 'Auto-Send (5s pause)')}
-                    </Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={[styles.modeToggleChip, continuousMode && styles.modeToggleChipContinuous]}
-                    onPress={() => setContinuousMode((prev) => !prev)}
-                    activeOpacity={0.75}
-                  >
-                    <MaterialCommunityIcons
-                      name="autorenew"
-                      size={15}
-                      color={continuousMode ? '#FFFFFF' : '#334155'}
-                    />
-                    <Text style={[styles.modeToggleText, continuousMode && styles.modeToggleTextActive]}>
-                      {isArabic
-                        ? (continuousMode ? 'محادثة متصلة ✓' : 'محادثة متصلة')
-                        : (continuousMode ? 'Continuous ✓' : 'Continuous')}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              )}
-
-              {/* Active Listening Banner (Patient Mode & 5s Mode) */}
-              {isListening && (
-                <View style={styles.listeningBanner}>
-                  <View style={[styles.listeningHeaderRow, isArabic && { flexDirection: 'row-reverse' }]}>
-                    <MaterialCommunityIcons name="microphone" size={18} color="#DC2626" />
-                    <Text style={[styles.listeningTitle, isArabic && { textAlign: 'right' }]}>
-                      {isArabic
-                        ? (patientMode
-                            ? 'أنا سامعك... خُد راحتك في الكلام واضغط «إرسال» لما تخلص'
-                            : 'أنا سامعك... خُد راحتك (سأرسل بعد 5 ثوانٍ صمت)')
-                        : (patientMode
-                            ? 'Listening... take your time and tap Send when done'
-                            : 'Listening... auto-sending after 5s of silence')}
-                    </Text>
-                  </View>
-                  <View style={[styles.listeningActionsRow, isArabic && { flexDirection: 'row-reverse' }]}>
+            ) : (
+              <View style={styles.welcomeBox}>
+                <MaterialCommunityIcons name="creation" size={28} color="#4F46E5" />
+                <Text style={styles.welcomeTitle}>
+                  {isGeminiActive
+                    ? (isArabic ? 'أهلاً بك! أنا Gemini مساعدك المالي ✨' : 'Hi! I am Gemini, your Financial Assistant ✨')
+                    : (isArabic ? 'أهلاً بك في المساعد المالي T 1000 🎙️' : 'Welcome to T 1000 Assistant 🎙️')}
+                </Text>
+                <Text style={styles.welcomeSub}>
+                  {isArabic
+                    ? 'كلمني بطبيعتك بالعامية المصرية عن أي حاجة في مصروفاتك، أو جرب أي سؤال من دول:'
+                    : 'Chat naturally about your spending, or tap any prompt below:'}
+                </Text>
+                <View style={[styles.pillsRow, { flexWrap: 'wrap', justifyContent: 'center' }, isArabic && { flexDirection: 'row-reverse' }]}>
+                  {[
+                    { ar: 'إيه وضع مصاريفي الشهر ده؟', en: 'How is my spending this month?' },
+                    { ar: 'أكتر حاجة بتسحب فلوسي إيه؟', en: 'What drains my money most?' },
+                    { ar: 'لو عايز أوفر 2000 جنيه أبدأ بإيه؟', en: 'How can I save 2000 this month?' },
+                    { ar: 'قارن مصاريفي الشهر ده باللي فات', en: 'Compare this month to last month' },
+                    { ar: 'فاضل معايا كام وهيكفوني؟', en: 'How much is left?' },
+                    { ar: 'صرفت كام النهارده؟', en: 'How much today?' },
+                  ].map((p, idx) => (
                     <TouchableOpacity
-                      style={styles.finishVoiceBtn}
-                      onPress={handleFinishVoiceAndSend}
-                      activeOpacity={0.8}
+                      key={idx}
+                      style={styles.queryPill}
+                      onPress={() => handleAskQuestion(isArabic ? p.ar : p.en)}
+                      activeOpacity={0.75}
                     >
-                      <MaterialCommunityIcons name="send" size={15} color="#FFFFFF" />
-                      <Text style={styles.finishVoiceBtnText}>
-                        {isArabic ? 'إرسال الكلام الآن' : 'Send Now'}
-                      </Text>
+                      <Text style={styles.queryPillText}>{isArabic ? p.ar : p.en}</Text>
                     </TouchableOpacity>
-                    <TouchableOpacity
-                      style={styles.cancelVoiceBtn}
-                      onPress={handleCancelVoice}
-                      activeOpacity={0.8}
-                    >
-                      <Text style={styles.cancelVoiceBtnText}>
-                        {isArabic ? 'إلغاء' : 'Cancel'}
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
+                  ))}
                 </View>
-              )}
-
-              {/* Interrupt / Stop Speaking Banner */}
-              {isSpeaking && (
-                <TouchableOpacity
-                  style={[styles.stopSpeakingBtn, isArabic && { flexDirection: 'row-reverse' }]}
-                  onPress={handleStopSpeaking}
-                  activeOpacity={0.8}
-                >
-                  <MaterialCommunityIcons name="volume-off" size={17} color="#B45309" />
-                  <Text style={styles.stopSpeakingText}>
-                    {isArabic ? 'إيقاف الصوت الآن (مقاطعة الرد)' : 'Stop Speaking Now'}
-                  </Text>
-                </TouchableOpacity>
-              )}
-
-              {/* Quick Prompt Pills (Phase 1 + Phase 2 Core Financial Questions) */}
-              <View style={[styles.pillsRow, { flexWrap: 'wrap' }, isArabic && { flexDirection: 'row-reverse' }]}>
-                {[
-                  { ar: 'صرفت كام النهارده؟', en: 'Spent today?' },
-                  { ar: 'صرفت كام آخر 7 أيام؟', en: 'Last 7 days?' },
-                  { ar: 'أكتر بند صرفت فيه؟', en: 'Top category?' },
-                  { ar: 'صرفت كام بالكريدت كارد؟', en: 'Credit card spend?' },
-                  { ar: 'وريني أكبر 5 عمليات صرف', en: 'Top 5 expenses' },
-                  { ar: 'فاضل معايا كام؟', en: 'Remaining balance?' },
-                ].map((p, idx) => (
-                  <TouchableOpacity
-                    key={idx}
-                    style={styles.queryPill}
-                    onPress={() => handleAskQuestion(isArabic ? p.ar : p.en)}
-                    activeOpacity={0.7}
-                  >
-                    <Text style={styles.queryPillText}>{isArabic ? p.ar : p.en}</Text>
-                  </TouchableOpacity>
-                ))}
               </View>
-
-              {/* Live Voice Mic + Text Question Input */}
-              <View style={[styles.inputRow, isArabic && { flexDirection: 'row-reverse' }]}>
-                <TextInput
-                  style={[styles.input, isArabic ? { textAlign: 'right' } : { textAlign: 'left' }]}
-                  placeholder={isArabic ? 'اسألني: صرفت كام آخر 7 أيام؟ أو فاضل معايا كام؟' : 'Ask: Last 7 days? or Remaining balance?'}
-                  placeholderTextColor={COLORS.textMuted}
-                  value={userQuery}
-                  onChangeText={setUserQuery}
-                  onSubmitEditing={() => handleFinishVoiceAndSend()}
-                />
-                {nativeMicReady && (
-                  <TouchableOpacity
-                    style={[styles.sendBtn, isListening && { backgroundColor: '#DC2626' }]}
-                    onPress={handleToggleMic}
-                    activeOpacity={0.7}
-                  >
-                    <MaterialCommunityIcons name={isListening ? 'microphone-off' : 'microphone'} size={20} color="#FFFFFF" />
-                  </TouchableOpacity>
-                )}
-                <TouchableOpacity
-                  style={[styles.sendBtn, { backgroundColor: COLORS.primaryDark }]}
-                  onPress={() => handleFinishVoiceAndSend()}
-                  activeOpacity={0.7}
-                >
-                  <MaterialCommunityIcons name="send" size={18} color="#FFFFFF" />
-                </TouchableOpacity>
-              </View>
-            </View>
-
-            {/* Big Action: Read Full Aloud */}
-            <TouchableOpacity
-              style={[styles.readAllBtn, SHADOWS.medium]}
-              onPress={() => {
-                const full = isArabic
-                  ? `تقرير الاستعلام المالي: إجمالي مصروفك اليوم هو ${todayTotal} ${currency.symbol}. وإجمالي مصروف أمس هو ${yesterdayTotal} ${currency.symbol}.`
-                  : `Financial Query: Today's total is ${todayTotal} ${currency.symbol}, and yesterday was ${yesterdayTotal} ${currency.symbol}.`;
-                setResponseMsg(full);
-                speakText(full, { language });
-              }}
-              activeOpacity={0.8}
-            >
-              <MaterialCommunityIcons name="text-to-speech" size={22} color="#FFFFFF" />
-              <Text style={styles.readAllBtnText}>
-                {isArabic ? 'نطق التقرير الصوتي بالكامل 🔊' : 'Read Full Report Aloud 🔊'}
-              </Text>
-            </TouchableOpacity>
+            )}
 
             {/* Quick Link to Add Expense */}
             {onOpenAddExpense && (
@@ -802,11 +658,108 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
               >
                 <MaterialCommunityIcons name="plus-circle" size={18} color={COLORS.primaryDark} />
                 <Text style={styles.addExpenseLinkText}>
-                  {isArabic ? 'تسجيل مصروف جديد بالمساعد الصوتي 🎙️' : 'Add New Expense with Voice Assistant 🎙️'}
+                  {isArabic ? 'تسجيل مصروف جديد بالصوت 🎙️' : 'Add New Expense by Voice 🎙️'}
                 </Text>
               </TouchableOpacity>
             )}
           </ScrollView>
+
+          {/* Pinned Bottom Gemini Chat Composer */}
+          <View style={styles.bottomComposer}>
+            {isSpeaking && (
+              <TouchableOpacity
+                style={[styles.stopSpeakingBtn, isArabic && { flexDirection: 'row-reverse' }]}
+                onPress={handleStopSpeaking}
+                activeOpacity={0.8}
+              >
+                <MaterialCommunityIcons name="volume-off" size={16} color="#B45309" />
+                <Text style={styles.stopSpeakingText}>
+                  {isArabic ? 'إيقاف الصوت الآن' : 'Stop Speaking'}
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {isListening && (
+              <View style={styles.listeningBanner}>
+                <View style={[styles.listeningHeaderRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                  <MaterialCommunityIcons name="microphone" size={18} color="#DC2626" />
+                  <Text style={[styles.listeningTitle, isArabic && { textAlign: 'right' }]}>
+                    {isArabic ? 'أنا سامعك... اتكلم براحتك' : 'Listening... speak naturally'}
+                  </Text>
+                </View>
+                <View style={[styles.listeningActionsRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                  <TouchableOpacity style={styles.finishVoiceBtn} onPress={handleFinishVoiceAndSend} activeOpacity={0.8}>
+                    <MaterialCommunityIcons name="send" size={15} color="#FFFFFF" />
+                    <Text style={styles.finishVoiceBtnText}>{isArabic ? 'إرسال' : 'Send'}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.cancelVoiceBtn} onPress={handleCancelVoice} activeOpacity={0.8}>
+                    <Text style={styles.cancelVoiceBtnText}>{isArabic ? 'إلغاء' : 'Cancel'}</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            )}
+
+            {nativeMicReady && (
+              <View style={[styles.modeTogglesRow, isArabic && { flexDirection: 'row-reverse' }]}>
+                <TouchableOpacity
+                  style={[styles.modeToggleChip, patientMode && styles.modeToggleChipActive]}
+                  onPress={() => setPatientMode((prev) => !prev)}
+                  activeOpacity={0.75}
+                >
+                  <MaterialCommunityIcons
+                    name={patientMode ? 'timer-sand-complete' : 'microphone-outline'}
+                    size={14}
+                    color={patientMode ? '#FFFFFF' : '#334155'}
+                  />
+                  <Text style={[styles.modeToggleText, patientMode && styles.modeToggleTextActive]}>
+                    {isArabic
+                      ? (patientMode ? 'إرسال يدوي ✓' : 'استماع مباشر (بدون طقطقة)')
+                      : (patientMode ? 'Manual Send ✓' : 'Clean 1-Shot Mic')}
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.modeToggleChip, continuousMode && styles.modeToggleChipContinuous]}
+                  onPress={() => setContinuousMode((prev) => !prev)}
+                  activeOpacity={0.75}
+                >
+                  <MaterialCommunityIcons name="autorenew" size={14} color={continuousMode ? '#FFFFFF' : '#334155'} />
+                  <Text style={[styles.modeToggleText, continuousMode && styles.modeToggleTextActive]}>
+                    {isArabic
+                      ? (continuousMode ? 'محادثة متصلة ✓' : 'محادثة متصلة')
+                      : (continuousMode ? 'Continuous ✓' : 'Continuous')}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
+
+            <View style={[styles.inputRow, isArabic && { flexDirection: 'row-reverse' }]}>
+              <TextInput
+                style={[styles.input, isArabic ? { textAlign: 'right' } : { textAlign: 'left' }]}
+                placeholder={isArabic ? 'اسأل Gemini أي سؤال عن مصروفاتك...' : 'Ask Gemini anything about your finances...'}
+                placeholderTextColor={COLORS.textMuted}
+                value={userQuery}
+                onChangeText={setUserQuery}
+                onSubmitEditing={() => handleFinishVoiceAndSend()}
+              />
+              {nativeMicReady && (
+                <TouchableOpacity
+                  style={[styles.sendBtn, isListening && { backgroundColor: '#DC2626' }]}
+                  onPress={handleToggleMic}
+                  activeOpacity={0.7}
+                >
+                  <MaterialCommunityIcons name={isListening ? 'microphone-off' : 'microphone'} size={20} color="#FFFFFF" />
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                style={[styles.sendBtn, { backgroundColor: isGeminiActive ? '#4F46E5' : COLORS.primaryDark }]}
+                onPress={() => handleFinishVoiceAndSend()}
+                activeOpacity={0.7}
+              >
+                <MaterialCommunityIcons name="send" size={18} color="#FFFFFF" />
+              </TouchableOpacity>
+            </View>
+          </View>
         </View>
       </SafeAreaView>
     </Modal>
@@ -1281,5 +1234,65 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '800',
     color: '#4338CA',
+  },
+  compactStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: COLORS.surface,
+    borderRadius: 14,
+    paddingVertical: 10,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  compactMetric: {
+    flex: 1,
+    alignItems: 'center',
+  },
+  compactLabel: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: COLORS.textMuted,
+    marginBottom: 2,
+  },
+  compactValue: {
+    fontSize: 13,
+    fontWeight: '900',
+  },
+  compactDivider: {
+    width: 1,
+    height: 26,
+    backgroundColor: '#E2E8F0',
+  },
+  welcomeBox: {
+    alignItems: 'center',
+    backgroundColor: '#FFFFFF',
+    borderRadius: 18,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: '#E0E7FF',
+    gap: 8,
+  },
+  welcomeTitle: {
+    fontSize: 15,
+    fontWeight: '900',
+    color: '#1E1B4B',
+    textAlign: 'center',
+  },
+  welcomeSub: {
+    fontSize: 12,
+    color: COLORS.textSecondary,
+    textAlign: 'center',
+    lineHeight: 18,
+    marginBottom: 6,
+  },
+  bottomComposer: {
+    backgroundColor: COLORS.surface,
+    borderTopWidth: 1,
+    borderTopColor: '#E2E8F0',
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    paddingBottom: 14,
   },
 });
