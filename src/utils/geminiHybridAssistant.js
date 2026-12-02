@@ -6,29 +6,30 @@ export const GEMINI_VOICE_STORAGE = '@masrofy_t1000_gemini_voice';
 
 const GEMINI_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 
-const FALLBACK_GEMINI_MODELS = [
-  'gemini-2.5-flash',
+const FAST_GEMINI_MODELS = [
   'gemini-2.5-flash-lite',
-  'gemini-2.0-flash',
-  'gemini-1.5-flash',
+  'gemini-2.5-flash',
 ];
-const GEMINI_TIMEOUT_MS = 20000;
+const GEMINI_TIMEOUT_MS = 6500;
 
 let cachedWorkingModel = null;
 let cachedDiscoveredModels = null;
 let cachedDiscoveredForKey = '';
 
 /**
- * Dynamically queries Google's official /v1beta/models endpoint for the exact models
- * enabled on the user's API key that support generateContent, ranked fastest-first.
+ * Uses fastest Flash-Lite models directly (zero extra /models discovery round-trip delay!),
+ * only calling /v1beta/models if both fast defaults fail with 404.
  */
-const discoverAvailableModels = async (cleanKey) => {
+const discoverAvailableModels = async (cleanKey, forceDiscovery = false) => {
+  if (!forceDiscovery) {
+    return FAST_GEMINI_MODELS;
+  }
   if (cachedDiscoveredModels && cachedDiscoveredForKey === cleanKey && cachedDiscoveredModels.length > 0) {
     return cachedDiscoveredModels;
   }
   try {
     const listUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`;
-    const res = await fetchWithTimeout(listUrl, { method: 'GET' }, 10000);
+    const res = await fetchWithTimeout(listUrl, { method: 'GET' }, 5000);
     if (!res.ok) {
       if (res.status === 401 || res.status === 403 || res.status === 400) {
         const errBody = await res.text().catch(() => '');
@@ -36,7 +37,7 @@ const discoverAvailableModels = async (cleanKey) => {
           throw new Error(`INVALID_API_KEY:${res.status}`);
         }
       }
-      return FALLBACK_GEMINI_MODELS;
+      return FAST_GEMINI_MODELS;
     }
     const data = await res.json();
     const models = (data?.models || [])
@@ -45,7 +46,7 @@ const discoverAvailableModels = async (cleanKey) => {
       .filter((name) => name && /gemini/i.test(name) && !/(embedding|tts|image|vision|audio|live|computer-use|robotics|deep-research)/i.test(name));
 
     if (models.length === 0) {
-      return FALLBACK_GEMINI_MODELS;
+      return FAST_GEMINI_MODELS;
     }
 
     const scoreModel = (name) => {
@@ -63,7 +64,7 @@ const discoverAvailableModels = async (cleanKey) => {
       return 30;
     };
 
-    const ranked = [...new Set(models)].sort((a, b) => scoreModel(b) - scoreModel(a)).slice(0, 6);
+    const ranked = [...new Set(models)].sort((a, b) => scoreModel(b) - scoreModel(a)).slice(0, 3);
     cachedDiscoveredModels = ranked;
     cachedDiscoveredForKey = cleanKey;
     return ranked;
@@ -71,7 +72,7 @@ const discoverAvailableModels = async (cleanKey) => {
     if (String(err?.message || '').startsWith('INVALID_API_KEY')) {
       throw err;
     }
-    return FALLBACK_GEMINI_MODELS;
+    return FAST_GEMINI_MODELS;
   }
 };
 
@@ -306,8 +307,8 @@ export const buildPrivacySafeSnapshot = (contextData = {}) => {
 
 const buildSystemPrompt = (snapshot, isArabic) => {
   const langRule = isArabic
-    ? 'تحدث بالعامية المصرية الطبيعية الودودة والذكية كمساعد مالي شخصي. اجعل ردك قصيراً ومباشراً جداً (جملة أو جملتين فقط) ليكون سريعاً جداً في النطق الصوتي.'
-    : 'Speak in warm, natural English (1-2 concise sentences max for fast voice playback).';
+    ? 'تحدث بالعامية المصرية الطبيعية الودودة. اجعل ردك قصيراً جداً ومباشراً في جملة واحدة فقط (بحد أقصى 15 كلمة) ليتم نطقه صوتياً بأقصى سرعة.'
+    : 'Speak in warm, natural English in ONE ultra-short sentence (max 15 words) for fastest voice playback.';
 
   return [
     'You are Gemini, the intelligent conversational financial assistant inside "Masrofy T 1000".',
@@ -387,7 +388,7 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
       contents,
       generationConfig: {
         temperature: 0.2,
-        maxOutputTokens: 512,
+        maxOutputTokens: 200,
         responseMimeType: 'application/json',
         ...(is25Model ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
@@ -621,12 +622,9 @@ export const synthesizeGeminiHumanVoice = async (
     return { ok: false };
   }
 
-  const promptText = isArabic
-    ? `اقرأ الكلام التالي بنبرة مصرية طبيعية دافئة وواضحة بدون أي مقدمات أو إضافات:\n${cleanText}`
-    : `Read the following text in a warm, natural, conversational tone with no extra commentary:\n${cleanText}`;
-
+  // Pass the clean short text directly (no long prefix) so Gemini TTS generates audio much faster
   const payload = {
-    contents: [{ parts: [{ text: promptText }] }],
+    contents: [{ parts: [{ text: cleanText }] }],
     generationConfig: {
       responseModalities: ['AUDIO'],
       speechConfig: {
@@ -648,7 +646,7 @@ export const synthesizeGeminiHumanVoice = async (
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       },
-      12000
+      9000
     );
 
     if (!res.ok) {
