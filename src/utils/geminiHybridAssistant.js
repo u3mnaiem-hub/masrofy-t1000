@@ -675,3 +675,97 @@ export const synthesizeGeminiHumanVoice = async (
     return { ok: false };
   }
 };
+
+/**
+ * Uses Gemini (fast flash-lite / thinkingBudget=0) to extract structured expense fields
+ * from free-form Egyptian Arabic or English voice dictation.
+ * Strictly validates IDs against real app categories & payment methods and NEVER guesses cash.
+ */
+export const parseExpenseWithGemini = async (
+  spokenText,
+  {
+    currentDraft = {},
+    categories = [],
+    paymentMethods = [],
+    apiKey = '',
+    enabled = true,
+    isArabic = true,
+    todayStr = '',
+    yesterdayStr = '',
+  } = {}
+) => {
+  const cleanKey = String(apiKey || '').trim();
+  const cleanText = String(spokenText || '').trim();
+  if (!enabled || !cleanKey || !cleanText) {
+    return { ok: false };
+  }
+
+  const catList = (categories || [])
+    .filter((c) => c && c.id && c.id !== 'switch' && c.id !== 'cc_pyd')
+    .map((c) => ({ id: c.id, nameAr: c.nameAr || c.name, nameEn: c.name || c.nameAr }));
+
+  const pmList = (paymentMethods || [])
+    .filter((m) => m && m.id)
+    .map((m) => ({
+      id: m.id,
+      nameAr: m.nameAr || m.displayName || m.name,
+      accountType: m.accountType || 'account',
+    }));
+
+  const systemPrompt = [
+    'You are an expense dictation parser for "Masrofy T 1000" (Egyptian Arabic & English).',
+    'Extract ONLY explicitly mentioned fields from the user\'s speech and merge with CURRENT_DRAFT.',
+    'STRICT RULES:',
+    '1. amount: positive number or null.',
+    '2. categoryId: MUST be an exact "id" from CATEGORIES below, or null if unclear.',
+    '3. paymentMethodId: MUST be an exact "id" from PAYMENT_METHODS below, or null if not explicitly mentioned. NEVER guess "csh" (cash) if the user did not say cash/كاش/نقدي! If the user said "كريدت" or "فيزا" without specifying which card AND there are multiple credit cards in PAYMENT_METHODS, return null for paymentMethodId.',
+    `4. date: "${yesterdayStr}" if user said امبارح/أمس/yesterday, otherwise "${todayStr}" or null.`,
+    '5. note: short clean Arabic description of what was bought (without repeating the amount or card name), or null.',
+    '6. Return STRICT JSON ONLY:',
+    '{"amount":number|null,"categoryId":string|null,"paymentMethodId":string|null,"date":string|null,"note":string|null}',
+    `CURRENT_DRAFT: ${JSON.stringify({
+      amount: currentDraft?.amount || null,
+      categoryId: currentDraft?.categoryId || null,
+      paymentMethodId: currentDraft?.paymentMethod || null,
+    })}`,
+    `CATEGORIES: ${JSON.stringify(catList)}`,
+    `PAYMENT_METHODS: ${JSON.stringify(pmList)}`,
+  ].join('\n');
+
+  try {
+    const { parsed, model } = await callGeminiJson({
+      apiKey: cleanKey,
+      systemPrompt,
+      userText: cleanText,
+    });
+
+    const validCatIds = new Set(catList.map((c) => c.id));
+    const validPmIds = new Set(pmList.map((m) => m.id));
+
+    const amount = Number(parsed?.amount);
+    const validAmount = Number.isFinite(amount) && amount > 0 ? amount : null;
+    const validCatId = parsed?.categoryId && validCatIds.has(parsed.categoryId) ? parsed.categoryId : null;
+    const validPmId = parsed?.paymentMethodId && validPmIds.has(parsed.paymentMethodId) ? parsed.paymentMethodId : null;
+    const validDate =
+      typeof parsed?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date.trim())
+        ? parsed.date.trim()
+        : null;
+    const validNote = typeof parsed?.note === 'string' && parsed.note.trim() ? parsed.note.trim() : null;
+
+    if (!validAmount && !validCatId && !validPmId && !validNote) {
+      return { ok: false };
+    }
+
+    return {
+      ok: true,
+      model,
+      amount: validAmount,
+      categoryId: validCatId,
+      paymentMethodId: validPmId,
+      date: validDate,
+      note: validNote,
+    };
+  } catch {
+    return { ok: false };
+  }
+};

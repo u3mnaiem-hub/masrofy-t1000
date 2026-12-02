@@ -17,6 +17,7 @@ import {
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS } from '../constants/theme';
@@ -40,6 +41,13 @@ import {
   handleSmartVoiceSilence,
   createDoubleSaveGuard,
 } from '../utils/voiceAssistant';
+import {
+  GEMINI_API_KEY_STORAGE,
+  GEMINI_ENABLED_STORAGE,
+  GEMINI_VOICE_STORAGE,
+  parseExpenseWithGemini,
+  synthesizeGeminiHumanVoice,
+} from '../utils/geminiHybridAssistant';
 
 export const AddTransactionModal = ({
   visible,
@@ -500,7 +508,79 @@ export const AddTransactionModal = ({
     }) || null;
   };
 
-  const speakSmartAndListen = (prompt, fallbackDelayMs = 4500) => {
+  const geminiCredsRef = useRef({ apiKey: '', enabled: true, voiceName: 'Orus' });
+  const entrySpeechSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (visible) {
+      Promise.all([
+        AsyncStorage.getItem(GEMINI_API_KEY_STORAGE),
+        AsyncStorage.getItem(GEMINI_ENABLED_STORAGE),
+        AsyncStorage.getItem(GEMINI_VOICE_STORAGE),
+      ])
+        .then(([k, en, v]) => {
+          geminiCredsRef.current = {
+            apiKey: (k || '').trim(),
+            enabled: en === null ? true : en === 'true',
+            voiceName: v === 'Kore' || v === 'device' ? v : 'Orus',
+          };
+        })
+        .catch(() => {});
+    } else {
+      entrySpeechSeqRef.current += 1;
+      try {
+        NativeModules.VoiceInputModule?.stopPcmAudio?.();
+      } catch {}
+    }
+  }, [visible]);
+
+  const speakEntryVoice = async (prompt, { onDone } = {}) => {
+    const clean = String(prompt || '').trim();
+    if (!clean) {
+      if (typeof onDone === 'function') onDone();
+      return;
+    }
+    entrySpeechSeqRef.current += 1;
+    const mySeq = entrySpeechSeqRef.current;
+    stopSpeech();
+    try {
+      NativeModules.VoiceInputModule?.stopPcmAudio?.();
+    } catch {}
+
+    const creds = geminiCredsRef.current;
+    const canUseHumanVoice =
+      Boolean(creds.apiKey) &&
+      creds.enabled &&
+      creds.voiceName !== 'device' &&
+      typeof NativeModules.VoiceInputModule?.playPcmBase64 === 'function';
+
+    if (canUseHumanVoice) {
+      try {
+        const tts = await synthesizeGeminiHumanVoice(clean, {
+          apiKey: creds.apiKey,
+          voiceName: creds.voiceName,
+          isArabic,
+        });
+        if (entrySpeechSeqRef.current !== mySeq) return;
+        if (tts?.ok && tts.base64) {
+          const played = await NativeModules.VoiceInputModule.playPcmBase64(tts.base64, tts.sampleRate || 24000);
+          if (entrySpeechSeqRef.current !== mySeq) return;
+          if (played) {
+            if (typeof onDone === 'function') onDone();
+            return;
+          }
+        }
+      } catch {}
+    }
+
+    if (entrySpeechSeqRef.current !== mySeq) return;
+    speakText(clean, {
+      language: isArabic ? 'ar' : 'en',
+      onDone,
+    });
+  };
+
+  const speakSmartAndListen = (prompt, fallbackDelayMs = 6500) => {
     if (autoListenTimerRef.current) clearTimeout(autoListenTimerRef.current);
     let listened = false;
     const triggerListen = () => {
@@ -513,13 +593,10 @@ export const AddTransactionModal = ({
       }
     };
     autoListenTimerRef.current = setTimeout(triggerListen, fallbackDelayMs);
-    speakText(prompt, {
-      language: isArabic ? 'ar' : 'en',
-      onDone: triggerListen,
-    });
+    speakEntryVoice(prompt, { onDone: triggerListen });
   };
 
-  // Smart Single-Sentence Voice Mode (never assumes payment method, asks missing slots, reads back & auto-saves)
+  // Smart Single-Sentence Voice Mode (Gemini Hybrid + 100% Offline Fallback, never assumes payment method)
   const handleExecuteOneLineVoice = async (spokenOverride) => {
     const text = (typeof spokenOverride === 'string' ? spokenOverride : oneLineSentence || '').trim();
     if (!text) {
@@ -535,6 +612,53 @@ export const AddTransactionModal = ({
     const categoriesList = allExpenseCategories || EXPENSE_CATEGORIES;
     const pmList = allPaymentMethods || PAYMENT_METHODS;
     const autoSaveEnabled = forceAutoSave || alertPrefs?.voiceAutoSaveEnabled !== false;
+
+    let effectiveDate = date || new Date().toISOString().split('T')[0];
+
+    // Step 1: If Gemini Hybrid is active, parse free-form Egyptian Arabic speech first
+    const creds = geminiCredsRef.current;
+    if (creds.apiKey && creds.enabled) {
+      try {
+        setVoiceLiveStatus(isArabic ? 'جاري الفهم بـ Gemini ✨...' : 'Understanding with Gemini ✨...');
+        const nowD = new Date();
+        const pad2 = (n) => String(n).padStart(2, '0');
+        const todayIso = `${nowD.getFullYear()}-${pad2(nowD.getMonth() + 1)}-${pad2(nowD.getDate())}`;
+        const yestD = new Date(nowD.getTime() - 86400000);
+        const yestIso = `${yestD.getFullYear()}-${pad2(yestD.getMonth() + 1)}-${pad2(yestD.getDate())}`;
+
+        const gem = await parseExpenseWithGemini(text, {
+          currentDraft: smartDraftRef.current,
+          categories: categoriesList,
+          paymentMethods: pmList,
+          apiKey: creds.apiKey,
+          enabled: creds.enabled,
+          isArabic,
+          todayStr: todayIso,
+          yesterdayStr: yestIso,
+        });
+
+        if (gem?.ok) {
+          const nextDraft = { ...smartDraftRef.current };
+          if (gem.amount && gem.amount > 0) nextDraft.amount = gem.amount;
+          if (gem.categoryId) {
+            const catObj = categoriesList.find((c) => c.id === gem.categoryId);
+            nextDraft.categoryId = gem.categoryId;
+            if (catObj) nextDraft.categoryName = catObj.nameAr || catObj.name;
+          }
+          if (gem.paymentMethodId) {
+            const pmObj = pmList.find((m) => m.id === gem.paymentMethodId);
+            nextDraft.paymentMethod = gem.paymentMethodId;
+            if (pmObj) nextDraft.paymentMethodName = pmObj.nameAr || pmObj.displayName || pmObj.name;
+          }
+          if (gem.note) nextDraft.note = gem.note;
+          if (gem.date) {
+            effectiveDate = gem.date;
+            setDate(gem.date);
+          }
+          smartDraftRef.current = nextDraft;
+        }
+      } catch {}
+    }
 
     const outcome = processSmartVoiceTurn({
       draft: smartDraftRef.current,
@@ -564,7 +688,7 @@ export const AddTransactionModal = ({
     if (outcome.status === 'ask') {
       setOneLineSentence('');
       setVoiceLiveStatus(`❓ ${outcome.question}`);
-      speakSmartAndListen(outcome.question, 5000);
+      speakSmartAndListen(outcome.question, 6500);
       return;
     }
 
@@ -574,7 +698,7 @@ export const AddTransactionModal = ({
       smartSaveGuardRef.current.reset();
       setOneLineSentence('');
       setVoiceLiveStatus(`❌ ${outcome.message}`);
-      speakText(outcome.message, { language: isArabic ? 'ar' : 'en' });
+      speakEntryVoice(outcome.message);
       return;
     }
 
@@ -587,14 +711,14 @@ export const AddTransactionModal = ({
 
       if (autoListenTimerRef.current) clearTimeout(autoListenTimerRef.current);
       setVoiceLiveStatus(`✅ ${confirmationText}`);
-      speakText(confirmationText, { language: isArabic ? 'ar' : 'en' });
+      speakEntryVoice(confirmationText);
 
       await addTransaction({
         type: mode === 'income' ? 'income' : 'expense',
         amount: draft.amount,
         categoryId: draft.categoryId,
         note: draft.note || (isArabic ? `تسجيل صوتي: ${draft.categoryName}` : `Voice entry: ${draft.categoryName}`),
-        date: date || new Date().toISOString().split('T')[0],
+        date: effectiveDate,
         paymentMethod: draft.paymentMethod,
       });
 
@@ -615,7 +739,7 @@ export const AddTransactionModal = ({
     smartDraftRef.current = createSmartVoiceDraft();
     setOneLineSentence(text);
     setVoiceLiveStatus(`✅ ${confirmationText}`);
-    speakText(confirmationText, { language: isArabic ? 'ar' : 'en' });
+    speakEntryVoice(confirmationText);
   };
 
   // Interactive Voice-Dictated Entry Step-by-Step (Auto-advances & auto-listens!)

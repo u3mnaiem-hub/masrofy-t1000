@@ -23,6 +23,8 @@ const LINKED_ACCOUNT_TYPES = [
 
 export const ManageBanksModal = ({ visible, onClose }) => {
   const {
+    transactions,
+    archivedMonths,
     customAccounts,
     deletedAccountIds,
     balances,
@@ -79,38 +81,71 @@ export const ManageBanksModal = ({ visible, onClose }) => {
     setCreditLimitInput('');
   };
 
+  const countLinkedRecords = (accountId) => {
+    const matchesTx = (t) =>
+      t && (t.paymentMethod === accountId || t.switchFrom === accountId || t.switchTo === accountId);
+    const currentCount = (transactions || []).filter(matchesTx).length;
+    let archivedCount = 0;
+    (archivedMonths || []).forEach((m) => {
+      if (Array.isArray(m?.transactions)) {
+        archivedCount += m.transactions.filter(matchesTx).length;
+      }
+    });
+    return { currentCount, archivedCount, totalCount: currentCount + archivedCount };
+  };
+
   const handleDeleteCustom = (acc) => {
-    Alert.alert(
-      isArabic ? 'حذف البطاقة / البنك' : 'Delete Bank / Card',
-      isArabic
-        ? `هل تريد حذف "${acc.bankName}" من قائمة البطاقات الأساسية؟`
-        : `Remove "${acc.bankName}" from your primary cards list?`,
-      [
-        { text: isArabic ? 'إلغاء' : 'Cancel', style: 'cancel' },
-        {
-          text: isArabic ? 'حذف' : 'Delete',
-          style: 'destructive',
-          onPress: () => deleteCustomAccount(acc.id),
-        },
-      ]
-    );
+    const { currentCount, archivedCount, totalCount } = countLinkedRecords(acc.id);
+    const title =
+      totalCount > 0
+        ? (isArabic ? `⚠️ تحذير خطير: يوجد ${totalCount} سجل مرتبط!` : `⚠️ Danger: ${totalCount} Linked Records!`)
+        : (isArabic ? '⚠️ تحذير قبل حذف البنك / الكارت' : '⚠️ Warning: Delete Bank / Card');
+
+    const msgAr =
+      totalCount > 0
+        ? `يوجد ${currentCount} معاملة في الشهر الحالي${archivedCount > 0 ? ` و${archivedCount} معاملة في الأرشيف` : ''} مرتبطة بـ «${acc.bankName}»!\n\n⚠️ حذف هذا البنك/الكارت نهائياً سيؤثر على الأرصدة والمديونيات والسجلات المرتبطة به ولا يمكن التراجع عنه.\n\nهل أنت متأكد تماماً من الحذف؟`
+        : `أنت على وشك حذف «${acc.bankName}» نهائياً من قائمة البطاقات والبنوك. هل أنت متأكد؟`;
+
+    const msgEn =
+      totalCount > 0
+        ? `There are ${currentCount} current-month${archivedCount > 0 ? ` and ${archivedCount} archived` : ''} transactions linked to "${acc.bankName}"!\n\n⚠️ Deleting this bank/card will affect balances, dues, and linked records permanently.\n\nAre you completely sure?`
+        : `You are about to permanently remove "${acc.bankName}" from your banks & cards list. Are you sure?`;
+
+    Alert.alert(title, isArabic ? msgAr : msgEn, [
+      { text: isArabic ? 'تراجع (إلغاء)' : 'Cancel', style: 'cancel' },
+      {
+        text: isArabic ? 'نعم، احذف رغم التحذير' : 'Yes, Delete Anyway',
+        style: 'destructive',
+        onPress: () => deleteCustomAccount(acc.id),
+      },
+    ]);
   };
 
   const handleDeleteBuiltIn = (card) => {
-    Alert.alert(
-      isArabic ? 'حذف كارت بنكي أساسي' : 'Delete Primary Bank Card',
-      isArabic
-        ? `هل تريد حذف "${card.title}" نهائياً من الشاشة الرئيسية وطرق الدفع؟ (يمكنك استعادته لاحقاً من نفس الشاشة)`
-        : `Remove "${card.title}" from the home screen and payment methods? (You can restore it anytime here)`,
-      [
-        { text: isArabic ? 'إلغاء' : 'Cancel', style: 'cancel' },
-        {
-          text: isArabic ? 'نعم، حذف' : 'Yes, Delete',
-          style: 'destructive',
-          onPress: () => deleteBuiltInAccount(card.id),
-        },
-      ]
-    );
+    const { currentCount, archivedCount, totalCount } = countLinkedRecords(card.id);
+    const title =
+      totalCount > 0
+        ? (isArabic ? `⚠️ تحذير خطير: يوجد ${totalCount} سجل مرتبط!` : `⚠️ Danger: ${totalCount} Linked Records!`)
+        : (isArabic ? '⚠️ تحذير قبل حذف كارت بنكي أساسي' : '⚠️ Warning: Delete Primary Bank Card');
+
+    const msgAr =
+      totalCount > 0
+        ? `يوجد ${currentCount} معاملة في الشهر الحالي${archivedCount > 0 ? ` و${archivedCount} معاملة في الأرشيف` : ''} مرتبطة بـ «${card.title}»!\n\n⚠️ حذفه من الشاشة الرئيسية وطرق الدفع سيؤثر على عرض ومتابعة السجلات المرتبطة به (يمكنك استعادته لاحقاً من نفس الشاشة).\n\nهل أنت متأكد تماماً من الاستمرار؟`
+        : `أنت على وشك حذف «${card.title}» من الشاشة الرئيسية وطرق الدفع (يمكنك استعادته لاحقاً من نفس الشاشة). هل أنت متأكد؟`;
+
+    const msgEn =
+      totalCount > 0
+        ? `There are ${currentCount} current-month${archivedCount > 0 ? ` and ${archivedCount} archived` : ''} transactions linked to "${card.title}"!\n\n⚠️ Removing it will affect how linked records appear (you can restore it later here).\n\nAre you sure?`
+        : `You are about to remove "${card.title}" from the home screen and payment methods (you can restore it anytime here). Are you sure?`;
+
+    Alert.alert(title, isArabic ? msgAr : msgEn, [
+      { text: isArabic ? 'تراجع (إلغاء)' : 'Cancel', style: 'cancel' },
+      {
+        text: isArabic ? 'نعم، احذف رغم التحذير' : 'Yes, Delete Anyway',
+        style: 'destructive',
+        onPress: () => deleteBuiltInAccount(card.id),
+      },
+    ]);
   };
 
   const getLinkedLabel = (key) => {

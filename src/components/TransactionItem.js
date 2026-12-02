@@ -119,15 +119,17 @@ export const TransactionItem = ({ item, onEdit, onDelete }) => {
   };
 
   const handleDelete = () => {
+    const noteLineAr = item.note ? `\n• الملاحظة: ${item.note}` : '';
+    const noteLineEn = item.note ? `\n• Note: ${item.note}` : '';
     Alert.alert(
-      isArabic ? 'حذف المعاملة' : 'Delete Transaction',
+      isArabic ? '⚠️ تحذير هام قبل حذف المعاملة' : '⚠️ Warning: Delete Transaction',
       isArabic
-        ? `هل أنت متأكد من حذف هذه المعاملة (${category.displayName} - ${formatAmount(item.amount)} ${currency.symbol})؟`
-        : `Are you sure you want to delete this transaction (${category.displayName} - ${formatAmount(item.amount)} ${currency.symbol})?`,
+        ? `أنت على وشك حذف هذه المعاملة نهائياً:\n• البند: ${category.displayName}\n• المبلغ: ${formatAmount(item.amount)} ${currency.symbol}\n• التاريخ: ${item.date || ''}${noteLineAr}\n\n⚠️ سيؤثر الحذف فوراً على أرصدتك المتبقية وتقاريرك الشهرية ولا يمكن التراجع عنه. هل أنت متأكد تماماً؟`
+        : `You are about to permanently delete this transaction:\n• Category: ${category.displayName}\n• Amount: ${formatAmount(item.amount)} ${currency.symbol}\n• Date: ${item.date || ''}${noteLineEn}\n\n⚠️ This will immediately alter your balances and reports and cannot be undone. Are you sure?`,
       [
-        { text: isArabic ? 'إلغاء' : 'Cancel', style: 'cancel' },
+        { text: isArabic ? 'تراجع (إلغاء)' : 'Cancel', style: 'cancel' },
         {
-          text: isArabic ? 'حذف' : 'Delete',
+          text: isArabic ? 'نعم، احذف نهائياً' : 'Yes, Delete Permanently',
           style: 'destructive',
           onPress: () => (onDelete ? onDelete(item) : deleteTransaction(item.id)),
         },
