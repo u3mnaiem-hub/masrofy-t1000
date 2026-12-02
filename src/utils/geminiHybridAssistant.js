@@ -648,7 +648,7 @@ export const synthesizeGeminiHumanVoice = async (
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       },
-      4500
+      12000
     );
 
     if (!res.ok) {
