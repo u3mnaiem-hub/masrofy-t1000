@@ -510,25 +510,6 @@ export const HomeScreen = ({ onNavigateToHistory, onNavigateToSettings, external
               </Text>
             </TouchableOpacity>
 
-            {/* Instant Voice Query for Today & Yesterday */}
-            <TouchableOpacity
-              style={[
-                styles.syncBtn,
-                {
-                  backgroundColor: toolbarBtnBg,
-                  borderColor: toolbarBtnBorder,
-                  paddingHorizontal: 10,
-                },
-              ]}
-              onPress={() => setVoiceQueryVisible(true)}
-              activeOpacity={0.7}
-            >
-              <MaterialCommunityIcons name="microphone-message" size={15} color={toolbarBtnText} />
-              <Text style={[styles.syncBtnText, { color: toolbarBtnText, fontWeight: '800' }]}>
-                {isArabic ? 'استعلام صوتي 🎙️' : 'Voice Query 🎙️'}
-              </Text>
-            </TouchableOpacity>
-
             {/* Instant Language Switcher Button (EN <-> AR) — placed where Dark Mode button used to be */}
             <TouchableOpacity
               style={[
@@ -1003,6 +984,20 @@ export const HomeScreen = ({ onNavigateToHistory, onNavigateToSettings, external
             </ScrollView>
           </View>
         </Modal>
+        {/* Big Floating Mic FAB — Direct 1-Tap Access to Masrofy T 1000 Voice Assistant */}
+        <TouchableOpacity
+          style={[
+            styles.floatingVoiceFab,
+            SHADOWS.medium,
+            isArabic ? { left: 16 } : { right: 16 },
+          ]}
+          onPress={() => setVoiceQueryVisible(true)}
+          activeOpacity={0.85}
+          accessibilityLabel={isArabic ? 'افتح المساعد الصوتي T 1000' : 'Open T 1000 Voice Assistant'}
+        >
+          <MaterialCommunityIcons name="microphone" size={30} color="#FFFFFF" />
+        </TouchableOpacity>
+
         {/* Voice Query Assistant Modal (Today & Yesterday Expenses) */}
         <VoiceQueryModal
           visible={voiceQueryVisible}
@@ -1422,5 +1417,19 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
     flex: 1,
+  },
+  floatingVoiceFab: {
+    position: 'absolute',
+    bottom: 20,
+    width: 62,
+    height: 62,
+    borderRadius: 31,
+    backgroundColor: '#4F46E5',
+    borderWidth: 2.5,
+    borderColor: '#C7D2FE',
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 10,
+    zIndex: 900,
   },
 });

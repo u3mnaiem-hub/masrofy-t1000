@@ -58,8 +58,8 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [nativeMicReady, setNativeMicReady] = useState(false);
-  // Patient Mode: keeps mic open across pauses until user taps Send (ON by default)
-  const [patientMode, setPatientMode] = useState(true);
+  // Clean 1-shot listening by default (no annoying restart beeps); user can toggle manual-send if desired
+  const [patientMode, setPatientMode] = useState(false);
   // Continuous Conversation Mode: auto-reopens mic after assistant finishes speaking
   const [continuousMode, setContinuousMode] = useState(false);
 

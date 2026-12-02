@@ -60,9 +60,9 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
         const val COMPLETE_SILENCE_LENGTH_MILLIS = 4500L
         const val POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS = 4000L
         const val MINIMUM_SPEECH_LENGTH_MILLIS = 6000L
-        private const val POST_SPEECH_GRACE_MS = 3800L
-        private const val MAX_SILENCE_RETRIES = 3
-        private const val MAX_PATIENT_SILENCE_RETRIES = 60
+        private const val POST_SPEECH_GRACE_MS = 1800L
+        private const val MAX_SILENCE_RETRIES = 1
+        private const val MAX_PATIENT_SILENCE_RETRIES = 2
         private const val SERVER_DISCONNECTED_RETRY_DELAY_MS = 600L
         private const val ERROR_SERVER_DISCONNECTED = 11
     }
@@ -303,11 +303,12 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
                     }
                     emitEvent("VoiceInputPartial", partialMap)
 
-                    // Give the user a grace period to continue speaking before finalizing
                     if (!holdUntilManualFinish) {
-                        scheduleFinalize(activeSessionId, activeGraceMs)
+                        // Clean 1-shot mode: deliver the recognized sentence immediately with ZERO restart beeps!
+                        scheduleFinalize(activeSessionId, 60L)
+                    } else {
+                        scheduleRestartRecognizer(activeSessionId, 450L)
                     }
-                    scheduleRestartRecognizer(activeSessionId, 180L)
                 } else if (accumulatedText.isNotEmpty()) {
                     if (!holdUntilManualFinish && finalizeRunnable == null) {
                         scheduleFinalize(activeSessionId, activeGraceMs)

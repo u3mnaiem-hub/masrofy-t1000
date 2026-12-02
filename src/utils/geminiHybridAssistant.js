@@ -3,13 +3,72 @@ import { answerConversationalQuestion } from './smartFinancialQuery.js';
 export const GEMINI_API_KEY_STORAGE = '@masrofy_t1000_gemini_api_key';
 export const GEMINI_ENABLED_STORAGE = '@masrofy_t1000_gemini_enabled';
 
-const GEMINI_MODELS = [
+const FALLBACK_GEMINI_MODELS = [
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
   'gemini-2.0-flash',
-  'gemini-2.0-flash-lite',
+  'gemini-1.5-flash',
 ];
 const GEMINI_TIMEOUT_MS = 20000;
+
+let cachedWorkingModel = null;
+let cachedDiscoveredModels = null;
+let cachedDiscoveredForKey = '';
+
+/**
+ * Dynamically queries Google's official /v1beta/models endpoint for the exact models
+ * enabled on the user's API key that support generateContent, ranked fastest-first.
+ */
+const discoverAvailableModels = async (cleanKey) => {
+  if (cachedDiscoveredModels && cachedDiscoveredForKey === cleanKey && cachedDiscoveredModels.length > 0) {
+    return cachedDiscoveredModels;
+  }
+  try {
+    const listUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`;
+    const res = await fetchWithTimeout(listUrl, { method: 'GET' }, 10000);
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403 || res.status === 400) {
+        const errBody = await res.text().catch(() => '');
+        if (/api[_ ]?key/i.test(errBody) || res.status === 401 || res.status === 403) {
+          throw new Error(`INVALID_API_KEY:${res.status}`);
+        }
+      }
+      return FALLBACK_GEMINI_MODELS;
+    }
+    const data = await res.json();
+    const models = (data?.models || [])
+      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter((name) => name && /gemini/i.test(name) && !/(embedding|tts|image|vision|audio|live|computer-use|robotics|deep-research)/i.test(name));
+
+    if (models.length === 0) {
+      return FALLBACK_GEMINI_MODELS;
+    }
+
+    const scoreModel = (name) => {
+      const n = name.toLowerCase();
+      if (n === 'gemini-2.5-flash') return 100;
+      if (n === 'gemini-2.5-flash-lite') return 95;
+      if (n.includes('flash') && n.includes('2.5')) return 90;
+      if (n.includes('flash') && n.includes('3')) return 88;
+      if (n.includes('flash-latest')) return 85;
+      if (n.includes('flash') && !n.includes('exp')) return 80;
+      if (n.includes('flash')) return 70;
+      if (n.includes('pro') && !n.includes('exp')) return 50;
+      return 30;
+    };
+
+    const ranked = [...new Set(models)].sort((a, b) => scoreModel(b) - scoreModel(a)).slice(0, 6);
+    cachedDiscoveredModels = ranked;
+    cachedDiscoveredForKey = cleanKey;
+    return ranked;
+  } catch (err) {
+    if (String(err?.message || '').startsWith('INVALID_API_KEY')) {
+      throw err;
+    }
+    return FALLBACK_GEMINI_MODELS;
+  }
+};
 
 /**
  * Builds a compact, privacy-safe aggregate snapshot (NO transaction notes, NO card/account numbers).
@@ -98,21 +157,25 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
     parts: [{ text: String(userText) }],
   });
 
+  const discovered = await discoverAvailableModels(cleanKey);
+  const candidateModels =
+    cachedWorkingModel && cachedDiscoveredForKey === cleanKey
+      ? [cachedWorkingModel, ...discovered.filter((m) => m !== cachedWorkingModel)]
+      : discovered;
+
   let lastError = null;
-  for (const model of GEMINI_MODELS) {
-    const is25 = model.includes('2.5');
-    const generationConfig = {
-      temperature: 0.2,
-      maxOutputTokens: 1024,
-      responseMimeType: 'application/json',
-      ...(is25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
-    };
+  let rateLimitError = null;
+  for (const model of candidateModels) {
     const payload = {
       ...(systemPrompt
         ? { system_instruction: { parts: [{ text: systemPrompt }] } }
         : {}),
       contents,
-      generationConfig,
+      generationConfig: {
+        temperature: 0.2,
+        maxOutputTokens: 1024,
+        responseMimeType: 'application/json',
+      },
     };
 
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
@@ -133,12 +196,17 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
           errDetail = errBody.slice(0, 140);
         }
 
-        if (res.status === 404 || res.status === 429 || res.status === 500 || res.status === 503) {
-          lastError = new Error(`HTTP_${res.status}:${errDetail || model}`);
-          continue;
-        }
         if (res.status === 401 || res.status === 403 || (res.status === 400 && /api[_ ]?key/i.test(errDetail))) {
           throw new Error(`INVALID_API_KEY:${res.status}:${errDetail}`);
+        }
+        if (res.status === 429) {
+          rateLimitError = new Error(`HTTP_429:${errDetail || model}`);
+          lastError = rateLimitError;
+          continue;
+        }
+        if (res.status === 404 || res.status === 400 || res.status === 500 || res.status === 503) {
+          lastError = new Error(`HTTP_${res.status}:${errDetail || model}`);
+          continue;
         }
         throw new Error(`HTTP_${res.status}:${errDetail}`);
       }
@@ -153,6 +221,7 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
 
       const jsonMatch = rawText.match(/\{[\s\S]*\}/);
       const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawText);
+      cachedWorkingModel = model;
       return { parsed, model };
     } catch (err) {
       lastError = err;
@@ -162,7 +231,7 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
     }
   }
 
-  throw lastError || new Error('GEMINI_FAILED');
+  throw rateLimitError || lastError || new Error('GEMINI_FAILED');
 };
 
 /**
