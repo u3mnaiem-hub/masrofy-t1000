@@ -552,6 +552,14 @@ export const AddTransactionModal = ({
     const creds = geminiCredsRef.current;
     const canUseSamsung = typeof NativeModules.VoiceInputModule?.speakWithSamsungTts === 'function';
 
+    const formatReasonAr = (reason) => {
+      const r = String(reason || '');
+      if (r.includes('429')) return 'وصول الحد المجاني المؤقت (429)';
+      if (r.includes('Abort') || r.includes('TIMEOUT')) return 'انتهاء مهلة الانتظار';
+      if (r.includes('400')) return 'رفض الطلب من السيرفر';
+      return r || 'تعذّر الاتصال';
+    };
+
     // 1. Samsung TTS direct mode (instant 0-second natural Samsung voice)
     if (creds.voiceName === 'samsung' && canUseSamsung) {
       try {
@@ -562,6 +570,13 @@ export const AddTransactionModal = ({
           return;
         }
       } catch {}
+      const notice = isArabic
+        ? 'تنبيه: تعذّر صوت سامسونج، فحولت للصوت الافتراضي. '
+        : 'Notice: Samsung TTS unavailable, switching to default voice. ';
+      setVoiceLiveStatus(`⚠️ ${notice.trim()}`);
+      if (entrySpeechSeqRef.current !== mySeq) return;
+      speakText(notice + clean, { language: isArabic ? 'ar' : 'en', onDone });
+      return;
     }
 
     // 2. Gemini Native Human Voice (Orus / Kore)
@@ -572,6 +587,7 @@ export const AddTransactionModal = ({
       typeof NativeModules.VoiceInputModule?.playPcmBase64 === 'function';
 
     if (canUseHumanVoice) {
+      let ttsFailReason = '';
       try {
         const tts = await synthesizeGeminiHumanVoice(clean, {
           apiKey: creds.apiKey,
@@ -586,12 +602,22 @@ export const AddTransactionModal = ({
             if (typeof onDone === 'function') onDone();
             return;
           }
+        } else {
+          ttsFailReason = tts?.reason || 'UNAVAILABLE';
         }
-      } catch {}
-      // If Gemini TTS failed/rate-limited, prefer Samsung TTS over Google TTS
+      } catch (e) {
+        ttsFailReason = String(e?.message || 'ERROR');
+      }
+
+      const reasonAr = formatReasonAr(ttsFailReason);
+      // Announce aloud why we switched from Gemini voice to Samsung TTS / Default!
       if (canUseSamsung) {
+        const noticeSam = isArabic
+          ? `تنبيه: حولت من صوت جيميني إلى صوت سامسونج بسبب ${reasonAr}. `
+          : `Notice: switched from Gemini voice to Samsung TTS due to ${ttsFailReason}. `;
+        setVoiceLiveStatus(`⚠️ ${noticeSam.trim()}`);
         try {
-          const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(clean, isArabic ? 'ar' : 'en', 1.05);
+          const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(noticeSam + clean, isArabic ? 'ar' : 'en', 1.05);
           if (entrySpeechSeqRef.current !== mySeq) return;
           if (spoke) {
             if (typeof onDone === 'function') onDone();
@@ -599,6 +625,14 @@ export const AddTransactionModal = ({
           }
         } catch {}
       }
+
+      const noticeDef = isArabic
+        ? `تنبيه: حولت من صوت جيميني إلى الصوت الافتراضي بسبب ${reasonAr}. `
+        : `Notice: switched from Gemini voice to default voice due to ${ttsFailReason}. `;
+      setVoiceLiveStatus(`⚠️ ${noticeDef.trim()}`);
+      if (entrySpeechSeqRef.current !== mySeq) return;
+      speakText(noticeDef + clean, { language: isArabic ? 'ar' : 'en', onDone });
+      return;
     }
 
     if (entrySpeechSeqRef.current !== mySeq) return;

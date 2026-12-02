@@ -142,6 +142,16 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
 
     const canUseSamsung = typeof NativeModules.VoiceInputModule?.speakWithSamsungTts === 'function';
 
+    const formatFallbackReasonAr = (reason) => {
+      const r = String(reason || '');
+      if (r.includes('429')) return 'وصول الحد المجاني المؤقت (429)';
+      if (r.includes('INVALID_API_KEY') || r.includes('401') || r.includes('403')) return 'مشكلة في مفتاح جيميني';
+      if (r.includes('Abort') || r.includes('TIMEOUT')) return 'انتهاء مهلة الانتظار';
+      if (r.includes('400')) return 'رفض الطلب من السيرفر (400)';
+      if (r.includes('Network') || r.includes('OFFLINE')) return 'انقطاع الإنترنت';
+      return r || 'تعذّر الاتصال';
+    };
+
     // 1. Samsung TTS direct mode (default — instant 0-second clear Samsung voice, 100% offline!)
     if (geminiVoiceRef.current === 'samsung' && canUseSamsung) {
       try {
@@ -152,6 +162,13 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
           return;
         }
       } catch {}
+      const notice = isArabic
+        ? 'تنبيه: تعذّر تشغيل صوت سامسونج، فحولت للصوت الافتراضي. '
+        : 'Notice: Samsung TTS unavailable, switching to default voice. ';
+      setMicErrorMsg(notice.trim());
+      if (speechTokenRef.current !== myToken) return;
+      speakText(notice + clean, { language, onDone: finish });
+      return;
     }
 
     // 2. Gemini Native Human Voice (Orus / Kore)
@@ -184,17 +201,16 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       } catch (e) {
         ttsFailReason = String(e?.message || 'ERROR');
       }
-      if (ttsFailReason) {
-        setMicErrorMsg(
-          ttsFailReason === 'HTTP_429'
-            ? (isArabic ? 'صوت Gemini وصل لحد الدقيقة المجاني (429) — تم التشغيل بصوت Samsung' : 'Gemini voice rate-limited (429) — fell back to Samsung')
-            : (isArabic ? `تعذّر صوت Gemini (${ttsFailReason}) — تم التشغيل بصوت Samsung` : `Gemini voice fallback (${ttsFailReason})`)
-        );
-      }
-      // If Gemini TTS rate-limited/timed out, fall back to Samsung TTS first!
+
+      const reasonAr = formatFallbackReasonAr(ttsFailReason);
+      // Fall back to Samsung TTS first and ANNOUNCE aloud why we switched!
       if (canUseSamsung) {
+        const noticeSam = isArabic
+          ? `تنبيه: حولت من صوت جيميني إلى صوت سامسونج بسبب ${reasonAr}. `
+          : `Notice: switched from Gemini voice to Samsung TTS due to ${ttsFailReason}. `;
+        setMicErrorMsg(noticeSam.trim());
         try {
-          const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(clean, language, 1.05);
+          const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(noticeSam + clean, language, 1.05);
           if (speechTokenRef.current !== myToken) return;
           if (spoke) {
             finish();
@@ -202,6 +218,14 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
           }
         } catch {}
       }
+
+      const noticeDef = isArabic
+        ? `تنبيه: حولت من صوت جيميني إلى الصوت الافتراضي بسبب ${reasonAr}. `
+        : `Notice: switched from Gemini voice to default voice due to ${ttsFailReason}. `;
+      setMicErrorMsg(noticeDef.trim());
+      if (speechTokenRef.current !== myToken) return;
+      speakText(noticeDef + clean, { language, onDone: finish });
+      return;
     }
 
     if (speechTokenRef.current !== myToken) return;
@@ -259,6 +283,9 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
           setIsListening(false);
           const msg = err?.message || (isArabic ? 'لم يتم التقاط صوت واضح — اضغط المايك وجرب تاني' : 'No clear speech detected — tap mic and retry');
           setMicErrorMsg(msg);
+          speakWithNaturalVoice(
+            isArabic ? `حصل خطأ في المايك: ${msg}` : `Microphone error: ${msg}`
+          );
         },
         onEnd: () => {
           setIsListening(false);
@@ -472,7 +499,17 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       return;
     }
 
-    speakWithNaturalVoice(result.spokenText || textOut, {
+    const fallbackPrefix =
+      result.source === 'local_fallback'
+        ? (isArabic
+            ? `تنبيه: تعذّر الاتصال بـ جيميني (${String(result.fallbackReason || 'انقطاع الاتصال').slice(0, 40)})، فحولت للوضع الأوفلاين. `
+            : `Notice: Gemini unreachable, switched to offline mode. `)
+        : '';
+    if (fallbackPrefix) {
+      setMicErrorMsg(fallbackPrefix.trim());
+    }
+
+    speakWithNaturalVoice(fallbackPrefix + (result.spokenText || textOut), {
       onDone: () => {
         if (continuousModeRef.current && visibleRef.current && nativeMicReady) {
           clearAutoListenTimer();

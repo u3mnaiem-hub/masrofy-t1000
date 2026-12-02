@@ -9,6 +9,7 @@ import {
   Switch,
   Alert,
   Image,
+  Animated,
   useWindowDimensions,
   DevSettings,
   NativeModules,
@@ -82,6 +83,34 @@ export const HomeScreen = ({ onNavigateToHistory, onNavigateToSettings, external
   const [headerTooltipText, setHeaderTooltipText] = useState('');
   const headerTooltipTimerRef = useRef(null);
   const hasShownStartupAlert = useRef(false);
+  const micBlinkAnim = useRef(new Animated.Value(1)).current;
+
+  const micFabSize = typeof alertPrefs?.micFabSize === 'number' ? alertPrefs.micFabSize : 72;
+  const micFabBaseOpacity = typeof alertPrefs?.micFabOpacity === 'number' ? alertPrefs.micFabOpacity : 0.72;
+  const micFabBlinkEnabled = alertPrefs?.micFabBlink !== false;
+
+  useEffect(() => {
+    if (!micFabBlinkEnabled) {
+      micBlinkAnim.setValue(1);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(micBlinkAnim, {
+          toValue: 0.42,
+          duration: 750,
+          useNativeDriver: true,
+        }),
+        Animated.timing(micBlinkAnim, {
+          toValue: 1,
+          duration: 750,
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [micFabBlinkEnabled, micBlinkAnim]);
 
   // Open Masrofy's direct voice expense dictation immediately when launched from U3m Alarm widget (masrofy://voice)
   useEffect(() => {
@@ -984,23 +1013,34 @@ export const HomeScreen = ({ onNavigateToHistory, onNavigateToSettings, external
             </ScrollView>
           </View>
         </Modal>
-        {/* Big Translucent Floating Mic FAB — Customizable Color & Opacity from Settings */}
-        <TouchableOpacity
+        {/* Big Translucent Blinking Floating Mic FAB — Customizable Size, Color, Opacity & Blink from Settings */}
+        <Animated.View
           style={[
-            styles.floatingVoiceFab,
-            SHADOWS.medium,
+            styles.floatingVoiceFabWrap,
             isArabic ? { left: 16 } : { right: 16 },
             {
-              backgroundColor: alertPrefs?.micFabColor || '#4F46E5',
-              opacity: typeof alertPrefs?.micFabOpacity === 'number' ? alertPrefs.micFabOpacity : 0.72,
+              opacity: Animated.multiply(micBlinkAnim, micFabBaseOpacity),
             },
           ]}
-          onPress={() => setVoiceQueryVisible(true)}
-          activeOpacity={0.85}
-          accessibilityLabel={isArabic ? 'افتح المساعد الصوتي T 1000' : 'Open T 1000 Voice Assistant'}
         >
-          <MaterialCommunityIcons name="microphone" size={34} color="#FFFFFF" />
-        </TouchableOpacity>
+          <TouchableOpacity
+            style={[
+              styles.floatingVoiceFab,
+              SHADOWS.medium,
+              {
+                width: micFabSize,
+                height: micFabSize,
+                borderRadius: micFabSize / 2,
+                backgroundColor: alertPrefs?.micFabColor || '#4F46E5',
+              },
+            ]}
+            onPress={() => setVoiceQueryVisible(true)}
+            activeOpacity={0.85}
+            accessibilityLabel={isArabic ? 'افتح المساعد الصوتي T 1000' : 'Open T 1000 Voice Assistant'}
+          >
+            <MaterialCommunityIcons name="microphone" size={Math.round(micFabSize * 0.48)} color="#FFFFFF" />
+          </TouchableOpacity>
+        </Animated.View>
 
         {/* Voice Query Assistant Modal (Today & Yesterday Expenses) */}
         <VoiceQueryModal
@@ -1422,9 +1462,12 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     flex: 1,
   },
-  floatingVoiceFab: {
+  floatingVoiceFabWrap: {
     position: 'absolute',
     bottom: 20,
+    zIndex: 900,
+  },
+  floatingVoiceFab: {
     width: 72,
     height: 72,
     borderRadius: 36,
@@ -1434,6 +1477,5 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     elevation: 10,
-    zIndex: 900,
   },
 });
