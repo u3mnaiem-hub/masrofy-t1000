@@ -622,9 +622,10 @@ export const synthesizeGeminiHumanVoice = async (
     return { ok: false };
   }
 
-  // Pass the clean short text directly (no long prefix) so Gemini TTS generates audio much faster
+  // Short TTS framing prefix is REQUIRED by gemini-2.5-flash-preview-tts so it reads questions/statements aloud instead of rejecting with HTTP 400
+  const ttsPrompt = isArabic ? `اقرأ التالي بصوت طبيعي: ${cleanText}` : `Say naturally: ${cleanText}`;
   const payload = {
-    contents: [{ parts: [{ text: cleanText }] }],
+    contents: [{ parts: [{ text: ttsPrompt }] }],
     generationConfig: {
       responseModalities: ['AUDIO'],
       speechConfig: {
@@ -646,18 +647,18 @@ export const synthesizeGeminiHumanVoice = async (
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       },
-      9000
+      12000
     );
 
     if (!res.ok) {
-      return { ok: false, status: res.status };
+      return { ok: false, status: res.status, reason: `HTTP_${res.status}` };
     }
 
     const data = await res.json();
     const parts = data?.candidates?.[0]?.content?.parts || [];
     const audioPart = parts.find((p) => p?.inlineData?.data);
     if (!audioPart?.inlineData?.data) {
-      return { ok: false };
+      return { ok: false, reason: 'NO_AUDIO' };
     }
 
     const mime = String(audioPart.inlineData.mimeType || '');
@@ -669,8 +670,8 @@ export const synthesizeGeminiHumanVoice = async (
       base64: audioPart.inlineData.data,
       sampleRate: Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 24000,
     };
-  } catch {
-    return { ok: false };
+  } catch (err) {
+    return { ok: false, reason: String(err?.message || 'TIMEOUT') };
   }
 };
 

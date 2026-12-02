@@ -162,6 +162,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       typeof NativeModules.VoiceInputModule?.playPcmBase64 === 'function';
 
     if (canUseGeminiVoice) {
+      let ttsFailReason = '';
       try {
         const tts = await synthesizeGeminiHumanVoice(clean, {
           apiKey: geminiApiKeyRef.current,
@@ -170,14 +171,26 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
         });
         if (speechTokenRef.current !== myToken) return;
         if (tts?.ok && tts.base64) {
+          setMicErrorMsg('');
           const played = await NativeModules.VoiceInputModule.playPcmBase64(tts.base64, tts.sampleRate || 24000);
           if (speechTokenRef.current !== myToken) return;
           if (played) {
             finish();
             return;
           }
+        } else {
+          ttsFailReason = tts?.reason || 'UNAVAILABLE';
         }
-      } catch {}
+      } catch (e) {
+        ttsFailReason = String(e?.message || 'ERROR');
+      }
+      if (ttsFailReason) {
+        setMicErrorMsg(
+          ttsFailReason === 'HTTP_429'
+            ? (isArabic ? 'صوت Gemini وصل لحد الدقيقة المجاني (429) — تم التشغيل بصوت Samsung' : 'Gemini voice rate-limited (429) — fell back to Samsung')
+            : (isArabic ? `تعذّر صوت Gemini (${ttsFailReason}) — تم التشغيل بصوت Samsung` : `Gemini voice fallback (${ttsFailReason})`)
+        );
+      }
       // If Gemini TTS rate-limited/timed out, fall back to Samsung TTS first!
       if (canUseSamsung) {
         try {
