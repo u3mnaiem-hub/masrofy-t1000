@@ -3,8 +3,13 @@ import { answerConversationalQuestion } from './smartFinancialQuery.js';
 export const GEMINI_API_KEY_STORAGE = '@masrofy_t1000_gemini_api_key';
 export const GEMINI_ENABLED_STORAGE = '@masrofy_t1000_gemini_enabled';
 
-const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash'];
-const GEMINI_TIMEOUT_MS = 12000;
+const GEMINI_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+  'gemini-2.0-flash-lite',
+];
+const GEMINI_TIMEOUT_MS = 20000;
 
 /**
  * Builds a compact, privacy-safe aggregate snapshot (NO transaction notes, NO card/account numbers).
@@ -93,20 +98,23 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
     parts: [{ text: String(userText) }],
   });
 
-  const payload = {
-    system_instruction: {
-      parts: [{ text: systemPrompt }],
-    },
-    contents,
-    generationConfig: {
-      temperature: 0.2,
-      maxOutputTokens: 350,
-      responseMimeType: 'application/json',
-    },
-  };
-
   let lastError = null;
   for (const model of GEMINI_MODELS) {
+    const is25 = model.includes('2.5');
+    const generationConfig = {
+      temperature: 0.2,
+      maxOutputTokens: 1024,
+      responseMimeType: 'application/json',
+      ...(is25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+    };
+    const payload = {
+      ...(systemPrompt
+        ? { system_instruction: { parts: [{ text: systemPrompt }] } }
+        : {}),
+      contents,
+      generationConfig,
+    };
+
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
     try {
       const res = await fetchWithTimeout(url, {
@@ -117,20 +125,30 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
 
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
-        if (res.status === 404) {
-          lastError = new Error(`MODEL_NOT_FOUND:${model}`);
+        let errDetail = '';
+        try {
+          const parsedErr = JSON.parse(errBody);
+          errDetail = parsedErr?.error?.message || '';
+        } catch {
+          errDetail = errBody.slice(0, 140);
+        }
+
+        if (res.status === 404 || res.status === 429 || res.status === 500 || res.status === 503) {
+          lastError = new Error(`HTTP_${res.status}:${errDetail || model}`);
           continue;
         }
-        if (res.status === 400 || res.status === 401 || res.status === 403) {
-          throw new Error(`INVALID_API_KEY:${res.status}`);
+        if (res.status === 401 || res.status === 403 || (res.status === 400 && /api[_ ]?key/i.test(errDetail))) {
+          throw new Error(`INVALID_API_KEY:${res.status}:${errDetail}`);
         }
-        throw new Error(`HTTP_${res.status}:${errBody.slice(0, 120)}`);
+        throw new Error(`HTTP_${res.status}:${errDetail}`);
       }
 
       const data = await res.json();
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const rawText = parts.map((p) => p?.text || '').join('').trim();
       if (!rawText) {
-        throw new Error('EMPTY_GEMINI_RESPONSE');
+        lastError = new Error(`EMPTY_RESPONSE:${model}`);
+        continue;
       }
 
       const jsonMatch = rawText.match(/\{[\s\S]*\}/);
@@ -148,7 +166,7 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
 };
 
 /**
- * Tests a Gemini API key with a tiny ping request.
+ * Tests a Gemini API key with a tiny ping request and reports clear diagnostic feedback.
  */
 export const testGeminiApiKey = async (apiKey) => {
   const cleanKey = String(apiKey || '').trim();
@@ -158,8 +176,8 @@ export const testGeminiApiKey = async (apiKey) => {
   try {
     const { model } = await callGeminiJson({
       apiKey: cleanKey,
-      systemPrompt: 'Return strict JSON: {"ok":true}',
-      userText: 'ping',
+      systemPrompt: '',
+      userText: 'Reply with strict JSON only: {"ok":true}',
     });
     return {
       ok: true,
@@ -168,18 +186,25 @@ export const testGeminiApiKey = async (apiKey) => {
       messageEn: `API Key works! (${model}) ✨`,
     };
   } catch (err) {
-    const msg = String(err?.message || '');
+    const msg = String(err?.message || 'Unknown error');
     if (msg.startsWith('INVALID_API_KEY')) {
       return {
         ok: false,
-        messageAr: 'المفتاح غير صحيح أو غير مفعّل. تأكد من نسخه بالكامل من Google AI Studio.',
+        messageAr: 'المفتاح غير صحيح أو غير مفعّل. تأكد من نسخه بالكامل من Google AI Studio بدون مسافات.',
         messageEn: 'Invalid API key. Please check it in Google AI Studio.',
+      };
+    }
+    if (msg.startsWith('HTTP_429')) {
+      return {
+        ok: false,
+        messageAr: 'المفتاح صحيح لكن تم الوصول للحد المجاني المؤقت (429) — انتظر دقيقة وجرب تاني.',
+        messageEn: 'Rate limit reached (429) — wait a minute and retry.',
       };
     }
     return {
       ok: false,
-      messageAr: 'تعذّر الاتصال بـ Gemini حالياً (تحقق من الإنترنت).',
-      messageEn: 'Could not reach Gemini right now (check your internet connection).',
+      messageAr: `تعذّر الاتصال بـ Gemini حالياً (${msg.slice(0, 90)})`,
+      messageEn: `Could not reach Gemini (${msg.slice(0, 90)})`,
     };
   }
 };
