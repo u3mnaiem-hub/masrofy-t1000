@@ -78,7 +78,7 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
         const val POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS = 4000L
         const val MINIMUM_SPEECH_LENGTH_MILLIS = 6000L
         private const val POST_SPEECH_GRACE_MS = 1800L
-        private const val MAX_SILENCE_RETRIES = 1
+        private const val MAX_SILENCE_RETRIES = 0
         private const val MAX_PATIENT_SILENCE_RETRIES = 2
         private const val SERVER_DISCONNECTED_RETRY_DELAY_MS = 600L
         private const val ERROR_SERVER_DISCONNECTED = 11
@@ -412,6 +412,9 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
                     return@runOnUiThread
                 }
 
+                // Stop any active playback before opening the mic so audio focus is clean
+                stopPcmInternal()
+                stopSamsungTtsInternal()
                 cancelPendingTimers()
                 destroyRecognizer()
 
@@ -923,10 +926,26 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
                     return@runOnUiThread
                 }
 
-                // Initialize Samsung TTS engine explicitly ("com.samsung.SMT")
+                // Initialize Samsung TTS engine explicitly ("com.samsung.SMT") with a 2.5s init timeout so it NEVER hangs
+                val initSettled = AtomicBoolean(false)
                 var initTts: TextToSpeech? = null
+                val initTimeoutRunnable = Runnable {
+                    if (initSettled.compareAndSet(false, true)) {
+                        samsungTtsReady = false
+                        samsungTtsInitFailed = true
+                        try { initTts?.shutdown() } catch (_: Exception) {}
+                        promise.resolve(false)
+                    }
+                }
+                mainHandler.postDelayed(initTimeoutRunnable, 2500L)
+
                 initTts = TextToSpeech(reactContext, { status ->
                     UiThreadUtil.runOnUiThread {
+                        mainHandler.removeCallbacks(initTimeoutRunnable)
+                        if (!initSettled.compareAndSet(false, true)) {
+                            try { initTts?.shutdown() } catch (_: Exception) {}
+                            return@runOnUiThread
+                        }
                         val engine = initTts
                         if (status == TextToSpeech.SUCCESS && engine != null) {
                             samsungTts = engine

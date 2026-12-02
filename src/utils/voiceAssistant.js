@@ -168,54 +168,16 @@ export const subscribeVoiceEvents = ({ onReady, onPartial, onResult, onError, on
   };
 };
 
-let cachedArabicMaleVoice = null;
-let voicesLoaded = false;
-
-const preloadPreferredArabicVoice = async () => {
-  if (voicesLoaded || !Speech || typeof Speech.getAvailableVoicesAsync !== 'function') return;
-  voicesLoaded = true;
-  try {
-    const voices = await Speech.getAvailableVoicesAsync();
-    if (!Array.isArray(voices) || voices.length === 0) return;
-
-    const arVoices = voices.filter((v) =>
-      String(v?.language || '').toLowerCase().startsWith('ar')
-    );
-    if (arVoices.length === 0) return;
-
-    // Score Arabic voices: prefer Google's crisp male Arabic voices (ard / are / male) and local low-latency voices
-    const scoreVoice = (v) => {
-      const id = String(v?.identifier || '').toLowerCase();
-      const name = String(v?.name || '').toLowerCase();
-      let score = 0;
-      if (/(ard|are|male|man|rajul|رجل)/i.test(id) || /(ard|are|male|man)/i.test(name)) score += 100;
-      if (id.includes('local')) score += 20;
-      if (String(v?.quality || '').toLowerCase() === 'enhanced') score += 15;
-      if (String(v?.language || '').toLowerCase().includes('eg')) score += 10;
-      return score;
-    };
-
-    arVoices.sort((a, b) => scoreVoice(b) - scoreVoice(a));
-    if (arVoices[0]?.identifier) {
-      cachedArabicMaleVoice = arVoices[0].identifier;
-    }
-  } catch {}
-};
-
-// Warm up voice list eagerly on module load
-preloadPreferredArabicVoice();
-
 /**
- * Speaks text using the device's native TTS engine (auto-selecting the clearest installed Arabic male voice at 1.15x speed).
+ * Speaks text using the device's native TTS engine (clean, reliable, zero voice-ID conflicts).
  */
-export const speakText = (text, { language = 'ar', rate = 1.15, pitch = 1.0, onDone } = {}) => {
+export const speakText = (text, { language = 'ar', rate = 1.05, pitch = 1.0, onDone } = {}) => {
   if (!Speech || !Speech.speak) {
     console.log('[VoiceAssistant] Speech engine not available:', text);
     if (typeof onDone === 'function') onDone();
     return;
   }
   try {
-    if (!voicesLoaded) preloadPreferredArabicVoice();
     Speech.stop();
     let doneCalled = false;
     const triggerDone = () => {
@@ -226,7 +188,6 @@ export const speakText = (text, { language = 'ar', rate = 1.15, pitch = 1.0, onD
     };
     Speech.speak(text, {
       language: language === 'ar' ? 'ar-EG' : 'en-US',
-      ...(language === 'ar' && cachedArabicMaleVoice ? { voice: cachedArabicMaleVoice } : {}),
       rate,
       pitch,
       onDone: triggerDone,

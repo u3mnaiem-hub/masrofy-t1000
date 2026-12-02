@@ -76,6 +76,7 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   const [isTestingKey, setIsTestingKey] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
   const [lastAnswerSource, setLastAnswerSource] = useState('');
+  const [micErrorMsg, setMicErrorMsg] = useState('');
 
   const geminiApiKeyRef = React.useRef(geminiApiKey);
   geminiApiKeyRef.current = geminiApiKey;
@@ -226,10 +227,14 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       isVoiceInputAvailable().then((avail) => setNativeMicReady(Boolean(avail))).catch(() => setNativeMicReady(false));
       unsub = subscribeVoiceEvents({
         onPartial: (partialText) => {
-          if (partialText) setUserQuery(partialText);
+          if (partialText) {
+            setMicErrorMsg('');
+            setUserQuery(partialText);
+          }
         },
         onResult: (finalText) => {
           setIsListening(false);
+          setMicErrorMsg('');
           if (finalText) {
             setUserQuery(finalText);
             if (typeof handleAskQuestionRef.current === 'function') {
@@ -237,8 +242,10 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
             }
           }
         },
-        onError: () => {
+        onError: (err) => {
           setIsListening(false);
+          const msg = err?.message || (isArabic ? 'لم يتم التقاط صوت واضح — اضغط المايك وجرب تاني' : 'No clear speech detected — tap mic and retry');
+          setMicErrorMsg(msg);
         },
         onEnd: () => {
           setIsListening(false);
@@ -801,6 +808,12 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                   {isArabic ? 'إيقاف الصوت الآن' : 'Stop Speaking'}
                 </Text>
               </TouchableOpacity>
+            )}
+
+            {Boolean(micErrorMsg) && !isListening && (
+              <Text style={[styles.geminiStatusTxt, { color: '#DC2626', marginBottom: 6 }, isArabic && { textAlign: 'right' }]}>
+                ⚠️ {micErrorMsg}
+              </Text>
             )}
 
             {isListening && (
