@@ -388,7 +388,7 @@ const callGeminiJson = async ({ apiKey, systemPrompt, userText, history = [] }) 
       contents,
       generationConfig: {
         temperature: 0.2,
-        maxOutputTokens: 200,
+        maxOutputTokens: 400,
         responseMimeType: 'application/json',
         ...(is25Model ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },

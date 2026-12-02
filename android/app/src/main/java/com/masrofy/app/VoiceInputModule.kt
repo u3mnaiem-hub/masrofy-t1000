@@ -805,6 +805,7 @@ class VoiceInputModule(private val reactContext: ReactApplicationContext) :
 
                 if (audioPlaybackSeq.get() == mySeq) {
                     try { builtTrack.stop() } catch (_: Exception) {}
+                    try { Thread.sleep(180L) } catch (_: Exception) {}
                 }
                 promise.resolve(true)
             } catch (e: Exception) {
