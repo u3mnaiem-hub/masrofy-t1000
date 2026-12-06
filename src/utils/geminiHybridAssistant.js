@@ -2,8 +2,8 @@ import { answerConversationalQuestion } from './smartFinancialQuery.js';
 
 export const GEMINI_API_KEY_STORAGE = '@masrofy_t1000_gemini_api_key';
 export const GEMINI_ENABLED_STORAGE = '@masrofy_t1000_gemini_enabled';
-export const GEMINI_VOICE_STORAGE = '@masrofy_t1000_gemini_voice';
-export const GEMINI_SAVER_STORAGE = '@masrofy_t1000_gemini_quota_saver';
+export const GEMINI_VOICE_STORAGE = '@masrofy_t1000_voice_engine_v2';
+export const GEMINI_SAVER_STORAGE = '@masrofy_t1000_gemini_quota_saver_v2';
 
 const GEMINI_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 const GEMINI_TTS_MODELS = [
@@ -16,7 +16,8 @@ const FAST_GEMINI_MODELS = [
   'gemini-2.5-flash-lite',
   'gemini-2.5-flash',
 ];
-const GEMINI_TIMEOUT_MS = 6500;
+const GEMINI_TIMEOUT_MS = 4200;
+const REPHRASE_TIMEOUT_MS = 3800;
 
 let cachedWorkingModel = null;
 let cachedDiscoveredModels = null;
@@ -748,11 +749,244 @@ export const runGeminiDiagnostics = async (apiKey, { includeTts = true } = {}) =
 };
 
 /**
+ * Normalizes Arabic-Indic digits (٠-٩ / ۰-۹) and thousands separators (, / ٬)
+ * so we can strictly verify that Gemini did NOT alter, omit, round, or invent any number.
+ */
+const toAsciiDigitsAndNormalize = (str = '') => {
+  let s = String(str || '')
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/٫/g, '.');
+  while (/(\d)[,٬](\d{3}(?:\D|$))/.test(s)) {
+    s = s.replace(/(\d)[,٬](\d{3}(?:\D|$))/g, '$1$2');
+  }
+  return s;
+};
+
+/**
+ * Verifies 100% mathematical integrity between the locally calculated original reply
+ * and Gemini's Egyptian Arabic rephrased reply:
+ * - Every financial figure, balance, percentage, and count in originalText MUST be preserved.
+ * - Zero invented or modified numbers are allowed in rephrasedText.
+ * - Parenthetical ISO dates like (2026-12-06) may naturally become "النهارده"/"امبارح",
+ *   while their date parts remain allowed if mentioned.
+ */
+export const areNumbersPreserved = (originalText = '', rephrasedText = '') => {
+  const origNorm = toAsciiDigitsAndNormalize(originalText);
+  const rephNorm = toAsciiDigitsAndNormalize(rephrasedText);
+  if (!rephNorm.trim()) return false;
+
+  const optionalDateNums = new Set();
+  const isoMatches = origNorm.match(/\b\d{4}-\d{2}-\d{2}\b/g) || [];
+  for (const iso of isoMatches) {
+    for (const part of iso.split('-')) {
+      const n = Number(part);
+      if (Number.isFinite(n)) optionalDateNums.add(String(n));
+    }
+  }
+
+  const origNoIso = origNorm.replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ');
+  const rephNoIso = rephNorm.replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ');
+
+  const extractNums = (txt) =>
+    (txt.match(/\d+(?:\.\d+)?/g) || [])
+      .map((raw) => Number(raw))
+      .filter((n) => Number.isFinite(n))
+      .map((n) => String(n));
+
+  const requiredNums = extractNums(origNoIso);
+  const rephrasedNums = extractNums(rephNoIso);
+
+  const allowedSet = new Set([...requiredNums, ...optionalDateNums]);
+  // 1. Reject immediately if Gemini invented or altered ANY number
+  for (const num of rephrasedNums) {
+    if (!allowedSet.has(num)) {
+      return false;
+    }
+  }
+
+  // 2. Ensure every required number from the local calculation is still present
+  const rephrasedSet = new Set(rephrasedNums);
+  const allowWordCount = requiredNums.length > 1;
+  for (const req of requiredNums) {
+    if (rephrasedSet.has(req)) continue;
+    if (allowWordCount && req === '1' && /(واحد|واحده|واحدة|مره|مرة|عمليه|عملية|معامله|معاملة|one|single)/i.test(rephNorm)) {
+      continue;
+    }
+    if (
+      allowWordCount &&
+      req === '2' &&
+      /(عمليتين|معاملتين|مرتين|بندين|كارتين|بطاقتين|يومين|شهرين|حسابين|اتنين|اثنين|two)/i.test(rephNorm)
+    ) {
+      continue;
+    }
+    return false;
+  }
+
+  return true;
+};
+
+/**
+ * Fast, lightweight Egyptian Arabic rephraser:
+ * Takes ONLY the locally calculated original reply (~20-40 tokens) and asks Gemini Flash-Lite
+ * (thinkingBudget: 0) to rephrase it warmly & concisely in natural Egyptian Arabic WITHOUT
+ * changing any number. Falls back cleanly on timeout, 429, network failure, or number mismatch.
+ */
+export const rephraseAnswerWithGemini = async (
+  originalAnswer,
+  userQuestion = '',
+  { apiKey = '', enabled = true, isArabic = true, timeoutMs = REPHRASE_TIMEOUT_MS } = {}
+) => {
+  const cleanKey = String(apiKey || '').trim();
+  const cleanOriginal = String(originalAnswer || '').trim();
+  if (!enabled || !cleanKey || !cleanOriginal) {
+    return { ok: false, text: cleanOriginal, reason: 'DISABLED' };
+  }
+
+  if (Date.now() < textCooldownUntil) {
+    emitStatus({
+      stage: 'text',
+      state: 'cooldown',
+      sec: Math.ceil((textCooldownUntil - Date.now()) / 1000),
+      detail: textCooldownReason,
+    });
+    return { ok: false, text: cleanOriginal, reason: `HTTP_429:COOLDOWN ${textCooldownReason}`.trim() };
+  }
+
+  const systemPrompt = isArabic
+    ? [
+        'أنت مساعد مالي مصري ودود وسريع داخل تطبيق "مصروفي T 1000".',
+        'أعد صياغة الرد المالي المحسوب التالي بالعامية المصرية الطبيعية بأسلوب ودود ومختصر جداً ومناسب للنطق الصوتي المباشر (جملة أو جملتين قصيرتين فقط).',
+        'قاعدة صارمة لا استثناء فيها: ممنوع تماماً تغيير أو حذف أو تقريب أو اختراع أي رقم مالي أو رصيد أو نسبة مئوية أو عدد عمليات موجود في الرد الأصلي — احتفظ بكل الأرقام الحسابية كما هي بالضبط.',
+        'اكتب الرد المعاد صياغته فقط بدون أي مقدمات أو علامات تنصيص أو نجوم.',
+      ].join('\n')
+    : [
+        'You are a warm, concise voice financial assistant inside "Masrofy T 1000".',
+        'Rephrase the following pre-calculated financial answer into friendly, natural spoken English (1-2 short sentences).',
+        'STRICT RULE: NEVER change, drop, round, or invent ANY number. Keep every numeric value identical to the original reply.',
+        'Output ONLY the rephrased sentence with no quotes or markdown.',
+      ].join('\n');
+
+  const promptText = isArabic
+    ? `سؤال المستخدم: ${String(userQuestion || '').trim()}\nالرد الأصلي المحسوب: ${cleanOriginal}`
+    : `User question: ${String(userQuestion || '').trim()}\nCalculated original reply: ${cleanOriginal}`;
+
+  const candidateModels =
+    cachedWorkingModel && FAST_GEMINI_MODELS.includes(cachedWorkingModel)
+      ? [cachedWorkingModel, ...FAST_GEMINI_MODELS.filter((m) => m !== cachedWorkingModel)]
+      : FAST_GEMINI_MODELS;
+
+  let lastReason = 'OFFLINE';
+  let lastRateInfo = null;
+  let saw429 = false;
+
+  for (const model of candidateModels) {
+    const is25Model = /2\.5/i.test(model);
+    const payload = {
+      system_instruction: { parts: [{ text: systemPrompt }] },
+      contents: [{ role: 'user', parts: [{ text: promptText }] }],
+      generationConfig: {
+        temperature: 0.35,
+        maxOutputTokens: 200,
+        ...(is25Model ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+      },
+    };
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+    const startedAt = Date.now();
+    emitStatus({ stage: 'text', state: 'start', model });
+    usage.text += 1;
+
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        timeoutMs
+      );
+
+      if (!res.ok) {
+        const info = await parseGeminiErrorResponse(res);
+        emitStatus({
+          stage: 'text',
+          state: 'error',
+          model,
+          status: res.status,
+          detail: info.message,
+          daily: info.daily,
+          retrySec: info.retrySec,
+        });
+        if (res.status === 429) {
+          usage.rateLimited += 1;
+          saw429 = true;
+          lastRateInfo = info;
+          lastReason = `HTTP_429:${info.daily ? 'DAILY ' : ''}${info.message}`;
+          continue;
+        }
+        if (res.status === 401 || res.status === 403) {
+          return { ok: false, text: cleanOriginal, reason: `INVALID_API_KEY:${res.status}` };
+        }
+        lastReason = `HTTP_${res.status}:${info.message}`;
+        continue;
+      }
+
+      const data = await res.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      let rawReply = parts.map((p) => p?.text || '').join('').trim();
+
+      // If a mock or model returned JSON {"replyAr":"..."}, unwrap cleanly
+      if (rawReply.startsWith('{') && rawReply.endsWith('}')) {
+        try {
+          const j = JSON.parse(rawReply);
+          rawReply = String((isArabic ? j.replyAr || j.text : j.replyEn || j.text) || rawReply).trim();
+        } catch {}
+      }
+
+      const cleanedReply = rawReply
+        .replace(/^["'«»]+|["'«»]+$/g, '')
+        .replace(/[*_`#]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      if (!cleanedReply) {
+        lastReason = `EMPTY_RESPONSE:${model}`;
+        continue;
+      }
+
+      if (!areNumbersPreserved(cleanOriginal, cleanedReply)) {
+        emitStatus({ stage: 'text', state: 'error', model, status: 200, detail: 'NUMBER_GUARD_FALLBACK' });
+        return { ok: false, text: cleanOriginal, reason: 'NUMBER_GUARD_FALLBACK' };
+      }
+
+      cachedWorkingModel = model;
+      emitStatus({ stage: 'text', state: 'ok', model, ms: Date.now() - startedAt });
+      return { ok: true, text: cleanedReply, model };
+    } catch (err) {
+      const why = String(err?.name === 'AbortError' ? 'TIMEOUT' : err?.message || 'NETWORK');
+      emitStatus({ stage: 'text', state: 'error', model, status: 0, detail: why });
+      lastReason = why;
+    }
+  }
+
+  if (saw429 && lastRateInfo) {
+    const coolSec = lastRateInfo.daily ? 30 * 60 : Math.max(20, lastRateInfo.retrySec || 60);
+    textCooldownUntil = Date.now() + coolSec * 1000;
+    textCooldownReason = `${lastRateInfo.daily ? 'DAILY ' : ''}${lastRateInfo.quotaId || ''}`.trim();
+  }
+
+  return { ok: false, text: cleanOriginal, reason: lastReason };
+};
+
+/**
  * Main Hybrid Conversational Entry Point:
- * - Instant local CLOSE_APP check.
- * - If Gemini key is provided & enabled, uses Gemini for natural Egyptian Arabic understanding
- *   while delegating all financial calculations to the deterministic local engine (0% math hallucination).
- * - Automatically falls back to 100% offline local engine on network/key failure.
+ * 1. Local engine ALWAYS calculates the exact original answer first (balances, expenses, categories, cards, comparisons).
+ * 2. If Gemini API key is saved & enabled, sends the calculated original answer to Gemini to rephrase
+ *    into warm, concise, natural Egyptian Arabic WITHOUT changing any number.
+ * 3. If the phrasing wasn't recognized locally (intent === 'unknown'), lets Gemini route/answer from the snapshot.
+ * 4. If Gemini fails, times out, or there is no internet, returns the exact original local reply as-is!
  */
 export const answerHybridQuestion = async (
   questionText,
@@ -763,30 +997,69 @@ export const answerHybridQuestion = async (
   const isArabic = (contextData?.language || 'ar') === 'ar';
   const clean = String(questionText || '').trim();
 
-  // 1. Always run local engine first if it's an instant control command like CLOSE_APP
+  // 1. Always compute the deterministic local reply FIRST
   const quickLocal = answerConversationalQuestion(clean, contextData, convState);
-  if (quickLocal.action === 'CLOSE_APP') {
+  if (quickLocal.action === 'CLOSE_APP' || quickLocal.intent === 'empty') {
     return { ...quickLocal, source: 'local' };
   }
 
-  const hasKey = Boolean(String(apiKey || '').trim());
-  if (!enabled || !hasKey) {
+  const cleanKey = String(apiKey || '').trim();
+  if (!enabled || !cleanKey) {
     return { ...quickLocal, source: 'local' };
   }
 
-  // 1b. QUOTA SAVER: the free Gemini tier has tight daily/per-minute limits, so questions the local engine
-  // already understands (exact numbers, 0 quota, instant) are answered locally. Gemini handles open-ended ones.
-  if (!alwaysUseGemini && quickLocal.ok && quickLocal.intent && quickLocal.intent !== 'unknown') {
+  if (alwaysUseGemini === false && quickLocal.ok && quickLocal.intent && quickLocal.intent !== 'unknown') {
     emitStatus({ stage: 'route', state: 'local_saver', detail: quickLocal.intent });
     return { ...quickLocal, source: 'local_saver' };
   }
 
-  // 2. Call Gemini Hybrid Layer
+  // 2A. Local engine computed a real financial answer (balance, expenses, cards, comparisons, follow-ups):
+  // Send ONLY the calculated reply to Gemini for warm, concise Egyptian Arabic rephrasing (preserving all numbers).
+  if (quickLocal.ok && quickLocal.intent && quickLocal.intent !== 'unknown') {
+    const originalReply = isArabic ? quickLocal.answerAr : quickLocal.answerEn;
+    const rephrased = await rephraseAnswerWithGemini(originalReply, clean, {
+      apiKey: cleanKey,
+      enabled,
+      isArabic,
+    });
+
+    if (rephrased.ok && rephrased.text) {
+      const updatedHistory = (quickLocal.nextState?.history || []).slice();
+      if (updatedHistory.length > 0 && updatedHistory[updatedHistory.length - 1].role === 'assistant') {
+        updatedHistory[updatedHistory.length - 1] = {
+          ...updatedHistory[updatedHistory.length - 1],
+          text: rephrased.text,
+        };
+      }
+      return {
+        ...quickLocal,
+        originalAnswerAr: quickLocal.answerAr,
+        originalAnswerEn: quickLocal.answerEn,
+        answerAr: isArabic ? rephrased.text : quickLocal.answerAr,
+        answerEn: isArabic ? quickLocal.answerEn : rephrased.text,
+        spokenText: rephrased.text,
+        source: 'gemini_rephrased',
+        model: rephrased.model,
+        nextState: quickLocal.nextState
+          ? { ...quickLocal.nextState, history: updatedHistory }
+          : quickLocal.nextState,
+      };
+    }
+
+    // Gemini failed, offline, or number guard triggered -> return original local answer as-is!
+    return {
+      ...quickLocal,
+      source: 'local_fallback',
+      fallbackReason: rephrased.reason || 'OFFLINE',
+    };
+  }
+
+  // 2B. Unrecognized open phrasing (intent === 'unknown'): use Gemini routing / snapshot grounding
   try {
     const snapshot = buildPrivacySafeSnapshot(contextData);
     const systemPrompt = buildSystemPrompt(snapshot, isArabic);
     const { parsed, model } = await callGeminiJson({
-      apiKey,
+      apiKey: cleanKey,
       systemPrompt,
       userText: clean,
       history: convState?.history || [],
@@ -811,7 +1084,6 @@ export const answerHybridQuestion = async (
     if (parsed?.mode === 'LOCAL_ENGINE' && parsed?.canonicalQuestionAr) {
       const routedResult = answerConversationalQuestion(parsed.canonicalQuestionAr, contextData, convState);
       if (routedResult && routedResult.intent !== 'unknown') {
-        // Keep the user's original spoken text in history instead of the internal canonical text
         const fixedHistory = (routedResult.nextState?.history || []).slice();
         if (fixedHistory.length >= 2 && fixedHistory[fixedHistory.length - 2].role === 'user') {
           fixedHistory[fixedHistory.length - 2] = { role: 'user', text: clean };
@@ -828,7 +1100,6 @@ export const answerHybridQuestion = async (
       }
     }
 
-    // If DIRECT_REPLY or if local engine couldn't match the canonical route, use Gemini's grounded natural reply
     const replyAr = String(parsed?.replyAr || '').trim();
     const replyEn = String(parsed?.replyEn || '').trim();
     if (replyAr || replyEn) {
@@ -858,7 +1129,6 @@ export const answerHybridQuestion = async (
 
     return { ...quickLocal, source: 'local' };
   } catch (err) {
-    // Seamless offline fallback — never crashes or blocks the user
     return {
       ...quickLocal,
       source: 'local_fallback',

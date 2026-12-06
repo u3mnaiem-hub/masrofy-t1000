@@ -118,9 +118,9 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
   const [lastAnswerSource, setLastAnswerSource] = useState('');
   const [micErrorMsg, setMicErrorMsg] = useState('');
 
-  // Quota saver (default ON): known questions are answered locally (0 Gemini quota, instant)
-  const [saverMode, setSaverMode] = useState(true);
-  const saverModeRef = React.useRef(true);
+  // Default OFF so every locally calculated answer is sent to Gemini for Egyptian Arabic rephrasing
+  const [saverMode, setSaverMode] = useState(false);
+  const saverModeRef = React.useRef(false);
   saverModeRef.current = saverMode;
 
   // Live Gemini status (progress bar + log) and full diagnostics
@@ -197,8 +197,6 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     const canUseSamsung = typeof NativeModules.VoiceInputModule?.speakWithSamsungTts === 'function';
     const canUseGoogle = typeof NativeModules.VoiceInputModule?.speakWithGoogleTts === 'function';
 
-    const formatFallbackReasonAr = (reason) => describeGeminiFailure(reason, isArabic);
-
     const speakViaGoogleOrExpo = async (spokenStr) => {
       if (canUseGoogle) {
         try {
@@ -214,25 +212,27 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       speakText(spokenStr, { language, onDone: finish });
     };
 
-    // 1. Samsung TTS direct mode (default — instant 0-second clear Samsung voice, 100% offline!)
-    if (geminiVoiceRef.current === 'samsung' && canUseSamsung) {
-      try {
-        const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(clean, language, 1.05);
-        if (speechTokenRef.current !== myToken) return;
-        if (spoke) {
-          finish();
-          return;
-        }
-      } catch {}
-      const notice = isArabic
-        ? 'تنبيه: حولت من صوت سامسونج إلى صوت جوجل بسبب تعذّر محرك سامسونج. '
-        : 'Notice: Samsung TTS unavailable, switched to Google TTS. ';
-      setMicErrorMsg(notice.trim());
-      await speakViaGoogleOrExpo(notice + clean);
+    const speakViaSamsungThenFallback = async (spokenStr) => {
+      if (canUseSamsung) {
+        try {
+          const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(spokenStr, language, 1.05);
+          if (speechTokenRef.current !== myToken) return;
+          if (spoke) {
+            finish();
+            return;
+          }
+        } catch {}
+      }
+      await speakViaGoogleOrExpo(spokenStr);
+    };
+
+    // 1. Samsung TTS direct mode (default — instant 0-second clear Samsung voice, silent fallback if absent)
+    if (geminiVoiceRef.current === 'samsung') {
+      await speakViaSamsungThenFallback(clean);
       return;
     }
 
-    // 2. Gemini Native Human Voice (Orus / Kore)
+    // 2. Optional Gemini Human Voice (Orus / Kore) — silent fallback to Samsung TTS without spoken error notices
     const canUseGeminiVoice =
       Boolean(geminiApiKeyRef.current.trim()) &&
       geminiEnabledRef.current &&
@@ -240,7 +240,6 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       typeof NativeModules.VoiceInputModule?.playPcmBase64 === 'function';
 
     if (canUseGeminiVoice) {
-      let ttsFailReason = '';
       try {
         const tts = await synthesizeGeminiHumanVoice(clean, {
           apiKey: geminiApiKeyRef.current,
@@ -256,39 +255,14 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
             finish();
             return;
           }
-        } else {
-          ttsFailReason = tts?.reason || 'UNAVAILABLE';
         }
-      } catch (e) {
-        ttsFailReason = String(e?.message || 'ERROR');
-      }
+      } catch {}
 
-      const reasonDesc = formatFallbackReasonAr(ttsFailReason);
-      // Fall back to Google TTS Male first or Samsung TTS and ANNOUNCE aloud why we switched!
-      if (canUseSamsung) {
-        const noticeSam = isArabic
-          ? `تنبيه: حولت من صوت جيميني إلى صوت سامسونج بسبب ${reasonDesc}. `
-          : `Notice: switched from Gemini voice to Samsung TTS due to ${reasonDesc}. `;
-        setMicErrorMsg(noticeSam.trim());
-        try {
-          const spoke = await NativeModules.VoiceInputModule.speakWithSamsungTts(noticeSam + clean, language, 1.05);
-          if (speechTokenRef.current !== myToken) return;
-          if (spoke) {
-            finish();
-            return;
-          }
-        } catch {}
-      }
-
-      const noticeDef = isArabic
-        ? `تنبيه: حولت من صوت جيميني إلى صوت جوجل بسبب ${reasonDesc}. `
-        : `Notice: switched from Gemini voice to Google TTS due to ${reasonDesc}. `;
-      setMicErrorMsg(noticeDef.trim());
-      await speakViaGoogleOrExpo(noticeDef + clean);
+      await speakViaSamsungThenFallback(clean);
       return;
     }
 
-    // 3. Google TTS (Male) direct mode (#4 option — 'device')
+    // 3. Google TTS (Male) direct mode ('device')
     await speakViaGoogleOrExpo(clean);
   };
 
@@ -363,8 +337,10 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
           setGeminiEnabled(savedEnabled === null ? true : savedEnabled === 'true');
           if (savedVoice === 'samsung' || savedVoice === 'Orus' || savedVoice === 'Kore' || savedVoice === 'device') {
             setGeminiVoice(savedVoice);
+          } else {
+            setGeminiVoice('samsung');
           }
-          setSaverMode(savedSaver === null ? true : savedSaver === 'true');
+          setSaverMode(savedSaver === 'true');
         })
         .catch(() => {});
       isVoiceInputAvailable().then((avail) => setNativeMicReady(Boolean(avail))).catch(() => setNativeMicReady(false));
@@ -616,7 +592,6 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       clearAutoListenTimer();
       stopNativeVoiceListening();
       setIsListening(false);
-      setIsSpeaking(true);
       let closed = false;
       const closeNow = () => {
         if (closed) return;
@@ -634,25 +609,15 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
           } catch {}
         }
       };
-      speakText(result.spokenText || textOut, {
-        language,
+      speakWithNaturalVoice(result.spokenText || textOut, {
         onDone: closeNow,
       });
-      setTimeout(closeNow, 1600);
+      setTimeout(closeNow, 1800);
       return;
     }
 
-    const fallbackPrefix =
-      result.source === 'local_fallback'
-        ? (isArabic
-            ? `تنبيه: تعذّر الاتصال بـ جيميني (${describeGeminiFailure(result.fallbackReason, true)})، فحولت للوضع الأوفلاين. `
-            : `Notice: Gemini unreachable (${describeGeminiFailure(result.fallbackReason, false)}), switched to offline mode. `)
-        : '';
-    if (fallbackPrefix) {
-      setMicErrorMsg(fallbackPrefix.trim());
-    }
-
-    speakWithNaturalVoice(fallbackPrefix + (result.spokenText || textOut), {
+    // Speak the rephrased Egyptian Arabic reply (or the exact original reply if Gemini failed/offline) directly via Samsung TTS!
+    speakWithNaturalVoice(result.spokenText || textOut, {
       onDone: () => {
         if (continuousModeRef.current && visibleRef.current && nativeMicReady) {
           clearAutoListenTimer();
@@ -720,8 +685,8 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
 
                 <Text style={[styles.geminiCardDesc, isArabic && { textAlign: 'right' }]}>
                   {isArabic
-                    ? 'يفهم كلامك بالعامية المصرية بطلاقة مثل Gemini تماماً، بينما كل الحسابات تتم محلياً على جهازك بدقة 100% (وبدون إرسال تفاصيل معاملاتك أو ملاحظاتك). ولو مفيش إنترنت يرجع تلقائياً للأوفلاين.'
-                    : 'Understands free-form speech like Gemini while keeping all calculations 100% local and accurate (never sends transaction notes). Falls back offline automatically.'}
+                    ? 'يحسب التطبيق الرد الأصلي (الرصيد أو المصروفات) محلياً بدقة 100% أولاً، ثم يرسله لـ Gemini لإعادة صياغته بالعامية المصرية الطبيعية بأسلوب ودود ومختصر بدون تغيير أي رقم، ثم ينطقه فوراً بصوت Samsung TTS. ولو Gemini فشل أو مفيش نت، ينطق الرد الأصلي كما هو.'
+                    : 'Calculates the exact answer locally first (100% accurate), sends it to Gemini to rephrase warmly & concisely without changing any number, then speaks it via Samsung TTS (or speaks the original reply as-is if offline).'}
                 </Text>
 
                 <TouchableOpacity
@@ -998,11 +963,13 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                             marginTop: 5,
                           }}
                         >
-                          {lastAnswerSource === 'gemini'
-                            ? '✨ Gemini'
-                            : lastAnswerSource === 'gemini+local'
-                              ? '✨ Gemini + حساب محلي دقيق'
-                              : (isArabic ? '⚡ أوفلاين محلي' : '⚡ Local Offline')}
+                          {lastAnswerSource === 'gemini_rephrased'
+                            ? (isArabic ? '✨ صياغة Gemini المصرية + حساب محلي 100%' : '✨ Gemini Rephrased + 100% Local Math')
+                            : lastAnswerSource === 'gemini'
+                              ? '✨ Gemini'
+                              : lastAnswerSource === 'gemini+local'
+                                ? '✨ Gemini + حساب محلي دقيق'
+                                : (isArabic ? '⚡ الرد الأصلي المحلي' : '⚡ Local Original Reply')}
                         </Text>
                       )}
                     </View>
