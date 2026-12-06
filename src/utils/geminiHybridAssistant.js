@@ -980,13 +980,172 @@ export const rephraseAnswerWithGemini = async (
   return { ok: false, text: cleanOriginal, reason: lastReason };
 };
 
+export const GENERAL_CHAT_FALLBACK_AR = 'معلش، مش قادر أرد دلوقتي.';
+export const GENERAL_CHAT_FALLBACK_EN = 'Sorry, I cannot reply right now.';
+
+/**
+ * Direct General Conversational Handler (for any speech that is NOT an expense/balance/app command):
+ * Sends the user's message directly to Gemini Flash-Lite (thinkingBudget: 0, zero snapshot bloat)
+ * to reply in warm, natural Egyptian Arabic in at most 2-3 short sentences.
+ * On any failure or offline state, returns: "معلش، مش قادر أرد دلوقتي."
+ */
+export const answerGeneralWithGemini = async (
+  userText,
+  { apiKey = '', enabled = true, isArabic = true, history = [], timeoutMs = GEMINI_TIMEOUT_MS } = {}
+) => {
+  const cleanKey = String(apiKey || '').trim();
+  const cleanText = String(userText || '').trim();
+  const fallbackText = isArabic ? GENERAL_CHAT_FALLBACK_AR : GENERAL_CHAT_FALLBACK_EN;
+
+  if (!enabled || !cleanKey || !cleanText) {
+    return { ok: false, text: fallbackText, reason: 'DISABLED' };
+  }
+
+  if (Date.now() < textCooldownUntil) {
+    emitStatus({
+      stage: 'text',
+      state: 'cooldown',
+      sec: Math.ceil((textCooldownUntil - Date.now()) / 1000),
+      detail: textCooldownReason,
+    });
+    return { ok: false, text: fallbackText, reason: `HTTP_429:COOLDOWN ${textCooldownReason}`.trim() };
+  }
+
+  const systemPrompt = isArabic
+    ? [
+        'أنت مساعد صوتي ذكي مصري ودود ولطيف داخل تطبيق "مصروفي T 1000".',
+        'رد على كلام المستخدم مباشرة بالعامية المصرية الطبيعية بأسلوب ودود ومختصر جداً ومناسب للنطق الصوتي، في جملتين أو تلاتة بالكتير.',
+        'اكتب الرد الصافي فقط بدون أي نجوم أو عناوين أو قوائم نقطية أو علامات تنصيص.',
+      ].join('\n')
+    : [
+        'You are a warm, friendly voice assistant inside "Masrofy T 1000".',
+        'Reply warmly and concisely in natural spoken English in at most 2-3 short sentences suitable for TTS speech, with no markdown or bullet points.',
+      ].join('\n');
+
+  const contents = [];
+  const recentHistory = (history || []).slice(-4);
+  for (const turn of recentHistory) {
+    if (!turn?.text) continue;
+    contents.push({
+      role: turn.role === 'user' ? 'user' : 'model',
+      parts: [{ text: String(turn.text) }],
+    });
+  }
+  contents.push({
+    role: 'user',
+    parts: [{ text: cleanText }],
+  });
+
+  const candidateModels =
+    cachedWorkingModel && FAST_GEMINI_MODELS.includes(cachedWorkingModel)
+      ? [cachedWorkingModel, ...FAST_GEMINI_MODELS.filter((m) => m !== cachedWorkingModel)]
+      : FAST_GEMINI_MODELS;
+
+  let lastReason = 'OFFLINE';
+  let lastRateInfo = null;
+  let saw429 = false;
+
+  for (const model of candidateModels) {
+    const is25Model = /2\.5/i.test(model);
+    const payload = {
+      system_instruction: { parts: [{ text: systemPrompt }] },
+      contents,
+      generationConfig: {
+        temperature: 0.6,
+        maxOutputTokens: 220,
+        ...(is25Model ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+      },
+    };
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+    const startedAt = Date.now();
+    emitStatus({ stage: 'text', state: 'start', model });
+    usage.text += 1;
+
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        timeoutMs
+      );
+
+      if (!res.ok) {
+        const info = await parseGeminiErrorResponse(res);
+        emitStatus({
+          stage: 'text',
+          state: 'error',
+          model,
+          status: res.status,
+          detail: info.message,
+          daily: info.daily,
+          retrySec: info.retrySec,
+        });
+        if (res.status === 429) {
+          usage.rateLimited += 1;
+          saw429 = true;
+          lastRateInfo = info;
+          lastReason = `HTTP_429:${info.daily ? 'DAILY ' : ''}${info.message}`;
+          continue;
+        }
+        if (res.status === 401 || res.status === 403) {
+          return { ok: false, text: fallbackText, reason: `INVALID_API_KEY:${res.status}` };
+        }
+        lastReason = `HTTP_${res.status}:${info.message}`;
+        continue;
+      }
+
+      const data = await res.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      let rawReply = parts.map((p) => p?.text || '').join('').trim();
+
+      if (rawReply.startsWith('{') && rawReply.endsWith('}')) {
+        try {
+          const j = JSON.parse(rawReply);
+          rawReply = String((isArabic ? j.replyAr || j.text : j.replyEn || j.text) || rawReply).trim();
+        } catch {}
+      }
+
+      const cleanedReply = rawReply
+        .replace(/^["'«»]+|["'«»]+$/g, '')
+        .replace(/[*_`#]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      if (!cleanedReply) {
+        lastReason = `EMPTY_RESPONSE:${model}`;
+        continue;
+      }
+
+      cachedWorkingModel = model;
+      emitStatus({ stage: 'text', state: 'ok', model, ms: Date.now() - startedAt });
+      return { ok: true, text: cleanedReply, model };
+    } catch (err) {
+      const why = String(err?.name === 'AbortError' ? 'TIMEOUT' : err?.message || 'NETWORK');
+      emitStatus({ stage: 'text', state: 'error', model, status: 0, detail: why });
+      lastReason = why;
+    }
+  }
+
+  if (saw429 && lastRateInfo) {
+    const coolSec = lastRateInfo.daily ? 30 * 60 : Math.max(20, lastRateInfo.retrySec || 60);
+    textCooldownUntil = Date.now() + coolSec * 1000;
+    textCooldownReason = `${lastRateInfo.daily ? 'DAILY ' : ''}${lastRateInfo.quotaId || ''}`.trim();
+  }
+
+  return { ok: false, text: fallbackText, reason: lastReason };
+};
+
 /**
  * Main Hybrid Conversational Entry Point:
- * 1. Local engine ALWAYS calculates the exact original answer first (balances, expenses, categories, cards, comparisons).
- * 2. If Gemini API key is saved & enabled, sends the calculated original answer to Gemini to rephrase
- *    into warm, concise, natural Egyptian Arabic WITHOUT changing any number.
- * 3. If the phrasing wasn't recognized locally (intent === 'unknown'), lets Gemini route/answer from the snapshot.
- * 4. If Gemini fails, times out, or there is no internet, returns the exact original local reply as-is!
+ * 1. Local engine checks app commands (CLOSE_APP) and calculates exact financial replies (balances/expenses).
+ * 2. For financial replies: sends the calculated reply to Gemini to rephrase warmly & concisely in Egyptian Arabic
+ *    WITHOUT changing any number; if Gemini fails/offline, speaks the original reply as-is.
+ * 3. For non-financial speech (not about expenses or balance): sends directly to Gemini to reply in warm,
+ *    concise Egyptian Arabic (2-3 sentences max); if Gemini fails/offline, says "معلش، مش قادر أرد دلوقتي."
  */
 export const answerHybridQuestion = async (
   questionText,
@@ -1004,18 +1163,18 @@ export const answerHybridQuestion = async (
   }
 
   const cleanKey = String(apiKey || '').trim();
-  if (!enabled || !cleanKey) {
-    return { ...quickLocal, source: 'local' };
-  }
+  const isFinancialCommand = Boolean(quickLocal.ok && quickLocal.intent && quickLocal.intent !== 'unknown');
 
-  if (alwaysUseGemini === false && quickLocal.ok && quickLocal.intent && quickLocal.intent !== 'unknown') {
-    emitStatus({ stage: 'route', state: 'local_saver', detail: quickLocal.intent });
-    return { ...quickLocal, source: 'local_saver' };
-  }
+  // 2A. Speech IS an expense or balance query:
+  if (isFinancialCommand) {
+    if (!enabled || !cleanKey) {
+      return { ...quickLocal, source: 'local' };
+    }
+    if (alwaysUseGemini === false) {
+      emitStatus({ stage: 'route', state: 'local_saver', detail: quickLocal.intent });
+      return { ...quickLocal, source: 'local_saver' };
+    }
 
-  // 2A. Local engine computed a real financial answer (balance, expenses, cards, comparisons, follow-ups):
-  // Send ONLY the calculated reply to Gemini for warm, concise Egyptian Arabic rephrasing (preserving all numbers).
-  if (quickLocal.ok && quickLocal.intent && quickLocal.intent !== 'unknown') {
     const originalReply = isArabic ? quickLocal.answerAr : quickLocal.answerEn;
     const rephrased = await rephraseAnswerWithGemini(originalReply, clean, {
       apiKey: cleanKey,
@@ -1054,87 +1213,41 @@ export const answerHybridQuestion = async (
     };
   }
 
-  // 2B. Unrecognized open phrasing (intent === 'unknown'): use Gemini routing / snapshot grounding
-  try {
-    const snapshot = buildPrivacySafeSnapshot(contextData);
-    const systemPrompt = buildSystemPrompt(snapshot, isArabic);
-    const { parsed, model } = await callGeminiJson({
-      apiKey: cleanKey,
-      systemPrompt,
-      userText: clean,
-      history: convState?.history || [],
-    });
+  // 2B. Speech is NOT an expense or balance command -> send directly to Gemini for a friendly 2-3 sentence Egyptian Arabic reply!
+  // If Gemini fails, is disabled, or there is no internet, say: "معلش، مش قادر أرد دلوقتي."
+  const chatRes = await answerGeneralWithGemini(clean, {
+    apiKey: cleanKey,
+    enabled,
+    isArabic,
+    history: convState?.history || [],
+  });
 
-    if (parsed?.mode === 'CLOSE_APP') {
-      const answerAr = 'تمام، مع السلامة! جاري إغلاق التطبيق...';
-      const answerEn = 'Alright, goodbye! Closing the app...';
-      return {
-        ok: true,
-        intent: 'CLOSE_APP',
-        action: 'CLOSE_APP',
-        source: 'gemini',
-        model,
-        answerAr,
-        answerEn,
-        spokenText: isArabic ? 'تمام، مع السلامة' : 'Alright, goodbye',
-        nextState: convState,
-      };
-    }
+  const finalText = chatRes.ok && chatRes.text
+    ? chatRes.text
+    : (isArabic ? GENERAL_CHAT_FALLBACK_AR : GENERAL_CHAT_FALLBACK_EN);
 
-    if (parsed?.mode === 'LOCAL_ENGINE' && parsed?.canonicalQuestionAr) {
-      const routedResult = answerConversationalQuestion(parsed.canonicalQuestionAr, contextData, convState);
-      if (routedResult && routedResult.intent !== 'unknown') {
-        const fixedHistory = (routedResult.nextState?.history || []).slice();
-        if (fixedHistory.length >= 2 && fixedHistory[fixedHistory.length - 2].role === 'user') {
-          fixedHistory[fixedHistory.length - 2] = { role: 'user', text: clean };
-        }
-        return {
-          ...routedResult,
-          source: 'gemini+local',
-          model,
-          routedQuery: parsed.canonicalQuestionAr,
-          nextState: routedResult.nextState
-            ? { ...routedResult.nextState, history: fixedHistory }
-            : routedResult.nextState,
-        };
-      }
-    }
+  const nextHistory = [
+    ...(convState?.history || []).slice(-10),
+    { role: 'user', text: clean },
+    { role: 'assistant', text: finalText },
+  ];
 
-    const replyAr = String(parsed?.replyAr || '').trim();
-    const replyEn = String(parsed?.replyEn || '').trim();
-    if (replyAr || replyEn) {
-      const finalAr = replyAr || replyEn;
-      const finalEn = replyEn || replyAr;
-      const nextHistory = [
-        ...(convState?.history || []).slice(-10),
-        { role: 'user', text: clean },
-        { role: 'assistant', text: isArabic ? finalAr : finalEn },
-      ];
-      return {
-        ok: true,
-        intent: 'gemini_direct',
-        source: 'gemini',
-        model,
-        answerAr: finalAr,
-        answerEn: finalEn,
-        spokenText: isArabic ? finalAr : finalEn,
-        nextState: {
-          ...(convState || {}),
-          lastQuery: clean,
-          lastIntent: 'gemini_direct',
-          history: nextHistory,
-        },
-      };
-    }
-
-    return { ...quickLocal, source: 'local' };
-  } catch (err) {
-    return {
-      ...quickLocal,
-      source: 'local_fallback',
-      fallbackReason: String(err?.message || 'OFFLINE'),
-    };
-  }
+  return {
+    ok: chatRes.ok,
+    intent: 'general_chat',
+    source: chatRes.ok ? 'gemini_chat' : 'local_fallback',
+    model: chatRes.model || undefined,
+    fallbackReason: chatRes.ok ? undefined : (chatRes.reason || 'OFFLINE'),
+    answerAr: isArabic ? finalText : (chatRes.ok ? finalText : GENERAL_CHAT_FALLBACK_AR),
+    answerEn: isArabic ? (chatRes.ok ? finalText : GENERAL_CHAT_FALLBACK_EN) : finalText,
+    spokenText: finalText,
+    nextState: {
+      ...(convState || {}),
+      lastQuery: clean,
+      lastIntent: 'general_chat',
+      history: nextHistory,
+    },
+  };
 };
 
 /**

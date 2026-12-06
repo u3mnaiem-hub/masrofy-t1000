@@ -685,8 +685,8 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
 
                 <Text style={[styles.geminiCardDesc, isArabic && { textAlign: 'right' }]}>
                   {isArabic
-                    ? 'يحسب التطبيق الرد الأصلي (الرصيد أو المصروفات) محلياً بدقة 100% أولاً، ثم يرسله لـ Gemini لإعادة صياغته بالعامية المصرية الطبيعية بأسلوب ودود ومختصر بدون تغيير أي رقم، ثم ينطقه فوراً بصوت Samsung TTS. ولو Gemini فشل أو مفيش نت، ينطق الرد الأصلي كما هو.'
-                    : 'Calculates the exact answer locally first (100% accurate), sends it to Gemini to rephrase warmly & concisely without changing any number, then speaks it via Samsung TTS (or speaks the original reply as-is if offline).'}
+                    ? 'في أسئلة الرصيد والمصروفات يحسب الرد الأصلي محلياً بدقة 100% ثم يعيد صياغته بالعامية المصرية بدون تغيير أي رقم، وفي أي كلام عام آخر يرد عليك مباشرة بالعامية المصرية الودودة في جملتين تلاتة وبصوت Samsung TTS.'
+                    : 'Calculates balance/expense answers locally first then rephrases warmly without changing any number, and answers general non-financial speech directly via Gemini & Samsung TTS.'}
                 </Text>
 
                 <TouchableOpacity
@@ -965,11 +965,13 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                         >
                           {lastAnswerSource === 'gemini_rephrased'
                             ? (isArabic ? '✨ صياغة Gemini المصرية + حساب محلي 100%' : '✨ Gemini Rephrased + 100% Local Math')
-                            : lastAnswerSource === 'gemini'
-                              ? '✨ Gemini'
-                              : lastAnswerSource === 'gemini+local'
-                                ? '✨ Gemini + حساب محلي دقيق'
-                                : (isArabic ? '⚡ الرد الأصلي المحلي' : '⚡ Local Original Reply')}
+                            : lastAnswerSource === 'gemini_chat'
+                              ? (isArabic ? '✨ رد Gemini المباشر بالعامية المصرية' : '✨ Gemini Direct Chat')
+                              : lastAnswerSource === 'gemini'
+                                ? '✨ Gemini'
+                                : lastAnswerSource === 'gemini+local'
+                                  ? '✨ Gemini + حساب محلي دقيق'
+                                  : (isArabic ? '⚡ محلي' : '⚡ Local')}
                         </Text>
                       )}
                     </View>

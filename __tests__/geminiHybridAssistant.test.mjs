@@ -5,6 +5,7 @@ import {
   areNumbersPreserved,
   buildPrivacySafeSnapshot,
   resetGeminiCooldowns,
+  GENERAL_CHAT_FALLBACK_AR,
 } from '../src/utils/geminiHybridAssistant.js';
 import { createConversationState, answerConversationalQuestion } from '../src/utils/smartFinancialQuery.js';
 
@@ -42,7 +43,7 @@ const baseCtx = {
   now: new Date('2026-11-27T12:00:00'),
 };
 
-test('1. Offline fallback when no API key is set returns exact local answer', async () => {
+test('1. Offline fallback on expense query when no API key is set returns exact local answer', async () => {
   resetGeminiCooldowns();
   const res = await answerHybridQuestion('صرفت كام النهارده؟', baseCtx, createConversationState(), {
     apiKey: '',
@@ -164,7 +165,6 @@ test('5. Strict Number Guard rejects Gemini output if ANY number is changed or d
           content: {
             parts: [
               {
-                // Wrong amount 650 instead of 600!
                 text: 'النهارده صرفت 650 جنيه على عمليتين!',
               },
             ],
@@ -188,7 +188,7 @@ test('5. Strict Number Guard rejects Gemini output if ANY number is changed or d
   }
 });
 
-test('6. Graceful silent fallback returns exact original reply as-is when Gemini fails or offline', async () => {
+test('6. Graceful silent fallback on expense query returns exact original reply as-is when Gemini fails or offline', async () => {
   resetGeminiCooldowns();
   const origLocal = answerConversationalQuestion('صرفت كام النهارده؟', baseCtx, createConversationState());
   const origFetch = global.fetch;
@@ -211,48 +211,103 @@ test('6. Graceful silent fallback returns exact original reply as-is when Gemini
   }
 });
 
-test('7. Unrecognized colloquial Arabic routes via Gemini LOCAL_ENGINE to deterministic local math', async () => {
+test('7. Non-financial speech (not about expenses/balance) sends directly to Gemini and replies in warm Egyptian Arabic (2-3 sentences)', async () => {
   resetGeminiCooldowns();
   const origFetch = global.fetch;
-  global.fetch = async () => ({
-    ok: true,
-    status: 200,
-    json: async () => ({
-      candidates: [
-        {
-          content: {
-            parts: [
-              {
-                text: JSON.stringify({
-                  mode: 'LOCAL_ENGINE',
-                  canonicalQuestionAr: 'صرفت كام على الأكل الشهر ده؟',
-                  replyAr: '',
-                  replyEn: '',
-                }),
-              },
-            ],
+  let capturedPrompt = '';
+  global.fetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    capturedPrompt = body.contents[body.contents.length - 1].parts[0].text;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: 'الحمد لله تمام وزي الفل يا غالي! قولّي تحب أساعدك في إيه النهارده؟',
+                },
+              ],
+            },
           },
-        },
-      ],
-    }),
-  });
+        ],
+      }),
+    };
+  };
 
   try {
-    const res = await answerHybridQuestion(
-      'الأكل واخد مني حتة قد إيه يا ترى؟',
+    // Even general questions with "كام" like "الساعة كام؟" or greetings go to Gemini general chat!
+    const res1 = await answerHybridQuestion(
+      'إزيك يا بطل عامل إيه؟',
       baseCtx,
       createConversationState(),
       { apiKey: 'AIzaSyTestKey', enabled: true }
     );
-    assert.equal(res.ok, true);
-    assert.equal(res.source, 'gemini+local');
-    assert.equal(res.summaryData.total, 350);
+    assert.equal(res1.ok, true);
+    assert.equal(res1.intent, 'general_chat');
+    assert.equal(res1.source, 'gemini_chat');
+    assert.equal(res1.spokenText, 'الحمد لله تمام وزي الفل يا غالي! قولّي تحب أساعدك في إيه النهارده؟');
+    assert.equal(capturedPrompt, 'إزيك يا بطل عامل إيه؟');
+
+    const res2 = await answerHybridQuestion(
+      'الكيلو فيه كام جرام؟',
+      baseCtx,
+      res1.nextState,
+      { apiKey: 'AIzaSyTestKey', enabled: true }
+    );
+    assert.equal(res2.intent, 'general_chat');
+    assert.equal(res2.source, 'gemini_chat');
   } finally {
     global.fetch = origFetch;
   }
 });
 
-test('8. areNumbersPreserved unit checks (Arabic-Indic digits, commas, ISO dates, altered/invented numbers)', () => {
+test('8. Non-financial speech says "معلش، مش قادر أرد دلوقتي." when Gemini fails, offline, or no API key', async () => {
+  resetGeminiCooldowns();
+  const origFetch = global.fetch;
+  global.fetch = async () => {
+    throw new Error('Offline');
+  };
+
+  try {
+    const offlineRes = await answerHybridQuestion(
+      'احكيلي نكتة مصرية حلوة',
+      baseCtx,
+      createConversationState(),
+      { apiKey: 'AIzaSyTestKey', enabled: true }
+    );
+    assert.equal(offlineRes.ok, false);
+    assert.equal(offlineRes.intent, 'general_chat');
+    assert.equal(offlineRes.answerAr, 'معلش، مش قادر أرد دلوقتي.');
+    assert.equal(offlineRes.spokenText, GENERAL_CHAT_FALLBACK_AR);
+
+    const noKeyRes = await answerHybridQuestion(
+      'صباح الفل يا معلم',
+      baseCtx,
+      createConversationState(),
+      { apiKey: '', enabled: true }
+    );
+    assert.equal(noKeyRes.answerAr, 'معلش، مش قادر أرد دلوقتي.');
+    assert.equal(noKeyRes.spokenText, 'معلش، مش قادر أرد دلوقتي.');
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
+test('9. Category + كام ("الأكل الشهر ده كام؟") still computes local expenses (350) accurately', async () => {
+  resetGeminiCooldowns();
+  const res = await answerHybridQuestion('الأكل الشهر ده كام؟', baseCtx, createConversationState(), {
+    apiKey: '',
+    enabled: false,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.intent, 'total_expenses');
+  assert.equal(res.summaryData.total, 350);
+});
+
+test('10. areNumbersPreserved unit checks (Arabic-Indic digits, commas, ISO dates, altered/invented numbers)', () => {
   assert.equal(
     areNumbersPreserved(
       'صرفت في اليوم (2026-11-27) إجمالي 4,750 ج.م من خلال 2 معاملة.',
@@ -274,7 +329,7 @@ test('8. areNumbersPreserved unit checks (Arabic-Indic digits, commas, ISO dates
   );
 });
 
-test('9. buildPrivacySafeSnapshot reads exact ExpenseContext fields including per-card credit & debit details', () => {
+test('11. buildPrivacySafeSnapshot reads exact ExpenseContext fields including per-card credit & debit details', () => {
   const realExpenseContextMock = {
     ...baseCtx,
     balances: {

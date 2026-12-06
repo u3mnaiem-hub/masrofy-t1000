@@ -701,9 +701,9 @@ export const detectFinancialIntent = (rawText = '') => {
     return 'transaction_count';
   }
 
-  // 15. General expense total (supports optional category + payment method + date range!)
+  // 15. General expense total (requires an explicit expense/financial term so general questions like "الساعة كام؟" stay 'unknown')
   if (
-    /(صرفت|مصاريف|مصروف|المصروفات|انفقت|دفعت|مشتريات|اجمالي|مجموع|اعرضلي|وريني|كام|spent|expenses|total|how much)/i.test(
+    /(صرفت|مصاريف|مصروف|المصروفات|انفقت|دفعت|مشتريات|اشتريت|ضاع مني|ضيعت|سحبت|اتخصم|فلوسي|اجمالي المصاريف|مجموع المصاريف|اجمالي الصرف|spent|expenses|spending)/i.test(
       norm
     )
   ) {
@@ -768,13 +768,33 @@ export const answerFinancialQuestion = (questionText = '', contextData = {}) => 
     };
   }
 
-  const intent = detectFinancialIntent(cleanQuery);
+  let intent = detectFinancialIntent(cleanQuery);
   const dateRange = parseDateRangeFromQuestion(cleanQuery, { balances, archivedMonths, now });
   const categoryFilter = extractCategoryOrKeywordFilter(cleanQuery, allExpenseCategories);
   const paymentFilter = extractPaymentMethodFilter(cleanQuery, allPaymentMethods);
 
+  // Promote to 'total_expenses' when user names a known expense category or account + a quantity word (e.g. "الأكل الشهر ده كام؟")
+  if (
+    intent === 'unknown' &&
+    (categoryFilter || paymentFilter) &&
+    /(كام|بكام|اجمالي|مجموع|اعرضلي|وريني|اخد|واخد|ساحب|رايح|how much|total)/i.test(normClose)
+  ) {
+    intent = 'total_expenses';
+  }
+
+  // If user said "قارن ..." with zero financial categories and zero financial words (e.g. "قارن بين الآيفون والسامسونج"), treat as general chat ('unknown')
+  if (intent === 'compare_categories') {
+    const matchedCheck = extractMultipleCategories(cleanQuery, allExpenseCategories);
+    if (
+      matchedCheck.length === 0 &&
+      !/(مصاريف|مصروف|بند|بنود|صرف|فئه|فئات|category|categories|expenses|spending)/i.test(normClose)
+    ) {
+      intent = 'unknown';
+    }
+  }
+
   // Ambiguous account/card clarification (Part 4C — never guess!)
-  if (paymentFilter && paymentFilter.type === 'ambiguous') {
+  if (intent !== 'unknown' && paymentFilter && paymentFilter.type === 'ambiguous') {
     const namesAr = paymentFilter.candidates.map((c) => c.nameAr || c.displayName || c.name).join(' أم ');
     const namesEn = paymentFilter.candidates.map((c) => c.name || c.displayName || c.nameAr).join(' or ');
     const answerAr = `عندك أكتر من حساب/بطاقة مسجلة. تقصد أي واحدة بالظبط: ${namesAr}؟`;
@@ -800,7 +820,7 @@ export const answerFinancialQuestion = (questionText = '', contextData = {}) => 
     'average_monthly_savings',
     'spending_trend',
   ].includes(intent);
-  if (dateRange.missingArchive && !selfHandlesArchive) {
+  if (intent !== 'unknown' && dateRange.missingArchive && !selfHandlesArchive) {
     const answerAr = 'لا يوجد شهر مالي سابق محفوظ في «أرشيف الشهور» بعد، لذا لا تتوفر بيانات للشهر اللي فات.';
     const answerEn = 'There is no previous fiscal month saved in your Months Archive yet, so no last-month data is available.';
     return {
@@ -2109,7 +2129,13 @@ export const answerConversationalQuestion = (
   const newPm = extractPaymentMethodFilter(clean, allPaymentMethods);
   const newDate = parseDateRangeFromQuestion(clean, { balances, archivedMonths, now });
 
-  if (state.lastDateRange && (detectedDirectIntent === 'unknown' || wordsCount <= 4)) {
+  if (
+    state.lastDateRange &&
+    state.lastIntent &&
+    state.lastIntent !== 'unknown' &&
+    state.lastIntent !== 'general_chat' &&
+    wordsCount <= 5
+  ) {
     // 5a. Short category follow-up: "والأكل؟" / "طب والبنزين؟"
     if (newCat && !newDate.explicit && !newPm && detectedDirectIntent === 'unknown') {
       const scoped = getScopedExpenses({
@@ -2138,7 +2164,14 @@ export const answerConversationalQuestion = (
     }
 
     // 5b. Short date-range follow-up: "طب امبارح؟" / "والشهر اللي فات؟"
-    if (newDate.explicit && !newCat && !newPm && detectedDirectIntent === 'unknown') {
+    const normFollow = normalizeArabicText(clean).toLowerCase();
+    if (
+      newDate.explicit &&
+      !newCat &&
+      !newPm &&
+      detectedDirectIntent === 'unknown' &&
+      /^(طب|طيب|امال|و|في|خلال|عن)?\s*(امبارح|امس|البارحه|النهارده|اليوم|الشهر|الاسبوع|اخر|السنه|اول)(?=\s|$|[؟?!.,،])/i.test(normFollow)
+    ) {
       if (newDate.missingArchive) {
         const answerAr = 'لا يوجد شهر مالي سابق محفوظ في «أرشيف الشهور» بعد.';
         const answerEn = 'No previous fiscal month is saved in your Months Archive yet.';
