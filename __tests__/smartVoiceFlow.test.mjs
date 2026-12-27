@@ -5,7 +5,6 @@ import {
   BUDGET_BLINK_DURATION_MS,
   shouldBlinkBudgetPercentage,
   isBudgetPercentageAboveThreshold,
-  startsWithAmountOrNumber,
   parseSpokenExpense,
   createSmartVoiceDraft,
   processSmartVoiceTurn,
@@ -155,7 +154,7 @@ test('3. Credit card with two cards asks which card and resolves by name or ordi
   assert.equal(step2Name.draft.paymentMethod, 'cc_ar');
 });
 
-test('4. Unclear category asks only "ما هو بند الصرف؟" without reading all categories', () => {
+test('4. Unclear category asks about category and offers ALL real categories from the database (not just 3)', () => {
   const step1 = processSmartVoiceTurn({
     draft: createSmartVoiceDraft(),
     spokenText: '150 جنيه كاش',
@@ -168,12 +167,15 @@ test('4. Unclear category asks only "ما هو بند الصرف؟" without read
   assert.equal(step1.draft.paymentMethod, 'csh');
   assert.equal(step1.draft.awaitingSlot, 'category');
 
-  // Verify the assistant asks only "ما هو بند الصرف؟" and does NOT list all categories
-  assert.equal(step1.question, 'ما هو بند الصرف؟');
-  assert.equal(step1.question.includes('طعام وبقالة'), false);
-  assert.equal(step1.question.includes('فواتير ومرافق'), false);
-  assert.equal(step1.question.includes('مواصلات وانتقالات'), false);
-  assert.equal(step1.question.includes('متفرقات ونثريات'), false);
+  // Verify ALL selectable expense categories from the database are offered in the question
+  assert.ok(step1.question.includes('طعام وبقالة'));
+  assert.ok(step1.question.includes('فواتير ومرافق'));
+  assert.ok(step1.question.includes('مواصلات وانتقالات'));
+  assert.ok(step1.question.includes('أدوية وعلاج'));
+  assert.ok(step1.question.includes('مصاريف شخصية'));
+  assert.ok(step1.question.includes('صيانة وإصلاحات'));
+  assert.ok(step1.question.includes('متفرقات ونثريات'));
+  assert.ok(step1.question.includes('مدارس ودروس'));
 
   // User replies with "إصلاحات" -> completes without re-asking amount or payment method
   const step2 = processSmartVoiceTurn({
@@ -281,53 +283,3 @@ test('8. Blink threshold: above 75% blinks, 75% and below does NOT blink, and re
   assert.equal(shouldBlinkBudgetPercentage(85, true), false);
   assert.equal(isBudgetPercentageAboveThreshold(85), true);
 });
-
-test('9. Misc category (متفرقات ونثريات) matches متفرقات, نثريات, كافيه, فسحه, خروجه, قعده قهوة', () => {
-  const cases = [
-    '50 جنيه متفرقات كاش',
-    '40 جنيه نثريات كاش',
-    '80 جنيه كافيه كاش',
-    '120 جنيه فسحه كاش',
-    '150 جنيه فسحة كاش',
-    '200 جنيه خروجه كاش',
-    '200 جنيه خروجة كاش',
-    '60 جنيه قعده قهوه كاش',
-    '60 جنيه قعدة قهوة كاش',
-  ];
-
-  for (const spokenText of cases) {
-    const res = processSmartVoiceTurn({
-      draft: createSmartVoiceDraft(),
-      spokenText,
-      categories: ALL_DATABASE_CATEGORIES,
-      paymentMethods: PAYMENT_METHODS_TWO_CARDS,
-    });
-    assert.equal(res.status, 'complete', `Expected complete for: ${spokenText}`);
-    assert.equal(res.draft.categoryId, 'misc', `Expected misc for: ${spokenText}`);
-    assert.equal(res.draft.paymentMethod, 'csh');
-  }
-});
-
-test('10. startsWithAmountOrNumber detects leading values, amounts, and numbers as new expense intent', () => {
-  assert.equal(startsWithAmountOrNumber('100 جنيه كافيه'), true);
-  assert.equal(startsWithAmountOrNumber('١٥٠ بنزين كاش'), true);
-  assert.equal(startsWithAmountOrNumber('50.5 مواصلات'), true);
-  assert.equal(startsWithAmountOrNumber('200'), true);
-  assert.equal(startsWithAmountOrNumber('مية جنيه خروجة'), true);
-  assert.equal(startsWithAmountOrNumber('ميتين'), true);
-  assert.equal(startsWithAmountOrNumber('خمسين جنيه كاش'), true);
-  assert.equal(startsWithAmountOrNumber('ألف صيانة'), true);
-  assert.equal(startsWithAmountOrNumber('ب 75 جنيه كافيه'), true);
-
-  // Non-leading amounts / queries should remain false
-  assert.equal(startsWithAmountOrNumber('صرفت كام النهارده؟'), false);
-  assert.equal(startsWithAmountOrNumber('كام صرفت على الأكل؟'), false);
-  assert.equal(startsWithAmountOrNumber('آخر 3 أيام'), false);
-  assert.equal(startsWithAmountOrNumber('لو عايز أوفر 1000 جنيه؟'), false);
-  assert.equal(startsWithAmountOrNumber('تمام اقفل البرنامج'), false);
-  assert.equal(startsWithAmountOrNumber('فاضل معايا كام؟'), false);
-  assert.equal(startsWithAmountOrNumber('0 جنيه'), false);
-  assert.equal(startsWithAmountOrNumber('صفر'), false);
-  assert.equal(startsWithAmountOrNumber(''), false);
-});
-

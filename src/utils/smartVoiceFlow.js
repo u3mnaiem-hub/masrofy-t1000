@@ -173,40 +173,6 @@ export const extractAmountFromText = (input) => {
   return found && total > 0 ? total : null;
 };
 
-const NORMALIZED_ARABIC_NUMBER_WORDS = Object.entries(ARABIC_NUMBER_WORDS).reduce((acc, [key, val]) => {
-  acc[normalizeArabicText(key).toLowerCase()] = val;
-  return acc;
-}, {});
-
-/**
- * Returns true when the spoken/typed text begins with a positive value, amount, or number
- * (Western digits, Arabic-Indic digits, or Egyptian/Standard Arabic number words).
- * Used to route voice input straight into recording a new expense instead of a query.
- */
-export const startsWithAmountOrNumber = (input = '') => {
-  let norm = normalizeArabicText(input).toLowerCase().trim();
-  if (!norm) return false;
-
-  // Strip optional leading Arabic preposition "ب" when followed by whitespace or a digit (e.g. "ب 50 جنيه", "بـ50")
-  if (/^ب(?:\s+|\d)/.test(norm)) {
-    norm = norm.slice(1).trim();
-  }
-  if (!norm) return false;
-
-  // Leading digits (integer or decimal)
-  const digitMatch = norm.match(/^(\d+(?:\.\d+)?)(?:\s|$|[a-z\u0600-\u06FF])/i);
-  if (digitMatch) {
-    const val = parseFloat(digitMatch[1]);
-    return Number.isFinite(val) && val > 0;
-  }
-
-  // Leading Arabic number word (e.g. "مية جنيه خروجة", "خمسين كاش", "ألف")
-  const firstToken = norm.split(/[\s,،.!?؟]+/)[0];
-  if (!firstToken) return false;
-  const wordVal = NORMALIZED_ARABIC_NUMBER_WORDS[firstToken];
-  return wordVal !== undefined && wordVal > 0;
-};
-
 /**
  * Egyptian dialect & colloquial synonyms mapped to built-in category IDs.
  * Combined dynamically with ALL categories loaded from the database (built-in + custom).
@@ -236,8 +202,8 @@ const CATEGORY_SYNONYMS_BY_ID = {
     'mdsn', 'medical', 'pharmacy', 'medicine', 'doctor', 'hospital',
   ],
   personal: [
-    'شخصي', 'شخصيه', 'مصاريف شخصيه', 'قهوه', 'شاي', 'عصير',
-    'ترفيه', 'سينما', 'نادي', 'جيم', 'حلاقه', 'حلاق', 'كوافير', 'هديه',
+    'شخصي', 'شخصيه', 'مصاريف شخصيه', 'كافيه', 'قهوه', 'شاي', 'عصير',
+    'ترفيه', 'خروجه', 'سينما', 'نادي', 'جيم', 'حلاقه', 'حلاق', 'كوافير', 'هديه',
     'personal', 'coffee', 'cafe', 'gym', 'entertainment',
   ],
   mntnns: [
@@ -247,8 +213,7 @@ const CATEGORY_SYNONYMS_BY_ID = {
     'mntnns', 'maintenance', 'repairs', 'repair',
   ],
   misc: [
-    'متفرقات', 'نثريات', 'كافيه', 'فسحه', 'خروجه', 'قعده قهوه',
-    'متنوعه', 'متنوعات', 'اخري', 'أخرى', 'تسوق',
+    'متفرقات', 'نثريات', 'متنوعه', 'متنوعات', 'اخري', 'أخرى', 'تسوق',
     'هدوم', 'ملابس', 'لبس', 'شراء', 'مشتريات', 'جزمه', 'شنطه', 'مول',
     'ادوات', 'مستلزمات', 'ورق', 'مكتبه',
     'misc', 'miscellaneous', 'other', 'shopping',
@@ -622,14 +587,23 @@ export const buildSmartVoiceConfirmation = ({
 
 /**
  * Builds the short Egyptian Arabic question for a missing slot.
- * When category is missing/unclear, asks only "ما هو بند الصرف؟" without listing all categories.
+ * When category is missing/unclear, dynamically offers ALL real expense categories from the database!
  */
 export const buildQuestionForSlot = (slot, paymentMethods = [], categories = []) => {
   switch (slot) {
     case 'amount':
       return 'كام المبلغ؟';
-    case 'category':
-      return 'ما هو بند الصرف؟';
+    case 'category': {
+      const selectable = getSelectableExpenseCategories(categories);
+      if (selectable.length > 0) {
+        const allNames = selectable
+          .map((c) => c.nameAr || c.name)
+          .filter(Boolean)
+          .join('، أو ');
+        return `إيه البند؟ البنود المتاحة: ${allNames}؟`;
+      }
+      return 'إيه البند؟';
+    }
     case 'payment_method':
       return 'كاش ولا حساب بنكي ولا كارت ائتمان؟';
     case 'credit_card': {
