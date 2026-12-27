@@ -27,6 +27,10 @@ import {
   finishNativeVoiceListening,
   stopNativeVoiceListening,
   subscribeVoiceEvents,
+  startsWithAmountOrNumber,
+  createSmartVoiceDraft,
+  processSmartVoiceTurn,
+  createDoubleSaveGuard,
 } from '../utils/voiceAssistant';
 import {
   createConversationState,
@@ -91,12 +95,16 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
     formatAmount,
     language,
     isArabic,
+    addTransaction,
+    alertPrefs,
   } = useExpense();
   const [userQuery, setUserQuery] = useState('');
   const [responseMsg, setResponseMsg] = useState('');
   const [convState, setConvState] = useState(() => createConversationState());
   const convStateRef = React.useRef(convState);
   convStateRef.current = convState;
+  const expenseDraftRef = React.useRef(createSmartVoiceDraft());
+  const expenseSaveGuardRef = React.useRef(createDoubleSaveGuard());
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [nativeMicReady, setNativeMicReady] = useState(false);
@@ -272,6 +280,8 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
       setUserQuery('');
       setResponseMsg('');
       setConvState(createConversationState());
+      expenseDraftRef.current = createSmartVoiceDraft();
+      expenseSaveGuardRef.current.reset();
       setIsListening(false);
       setIsSpeaking(false);
       setIsThinking(false);
@@ -543,12 +553,113 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
 
   const isGeminiActive = Boolean(geminiApiKey.trim()) && geminiEnabled;
 
+  const appendConversationTurn = (userText, assistantText, sourceTag = 'local_expense') => {
+    setLastAnswerSource(sourceTag);
+    setResponseMsg(assistantText);
+    setConvState((prev) => {
+      const base = prev || createConversationState();
+      return {
+        ...base,
+        lastQuery: userText,
+        lastIntent: sourceTag === 'local_expense' ? 'add_expense' : base.lastIntent,
+        history: [
+          ...(base.history || []).slice(-10),
+          { role: 'user', text: userText },
+          { role: 'assistant', text: assistantText },
+        ],
+      };
+    });
+    setTimeout(() => {
+      try {
+        scrollViewRef.current?.scrollToEnd({ animated: true });
+      } catch {}
+    }, 120);
+  };
+
+  const handleVoiceExpenseTurn = async (query) => {
+    const autoSaveEnabled = alertPrefs?.voiceAutoSaveEnabled !== false;
+    const outcome = processSmartVoiceTurn({
+      draft: expenseDraftRef.current,
+      spokenText: query,
+      categories: allExpenseCategories || [],
+      paymentMethods: allPaymentMethods || [],
+      currencySymbol: currency?.symbol || (isArabic ? 'جنيه' : 'EGP'),
+      autoSaveEnabled,
+    });
+
+    expenseDraftRef.current = outcome.draft;
+
+    if (outcome.status === 'ask') {
+      appendConversationTurn(query, outcome.question, 'local_expense');
+      speakWithNaturalVoice(outcome.question, {
+        onDone: () => {
+          if (visibleRef.current && nativeMicReady) {
+            clearAutoListenTimer();
+            autoListenTimerRef.current = setTimeout(() => {
+              if (visibleRef.current && typeof startMicRef.current === 'function') {
+                startMicRef.current();
+              }
+            }, 450);
+          }
+        },
+      });
+      return;
+    }
+
+    if (outcome.status === 'cancelled') {
+      expenseDraftRef.current = createSmartVoiceDraft();
+      expenseSaveGuardRef.current.reset();
+      appendConversationTurn(query, outcome.message, 'local_expense');
+      speakWithNaturalVoice(outcome.message);
+      return;
+    }
+
+    // Complete: all 3 slots confirmed -> save new expense (NOT a query)
+    if (!expenseSaveGuardRef.current.tryAcquire()) return;
+    const { draft, confirmationText } = outcome;
+    try {
+      await addTransaction({
+        type: 'expense',
+        amount: draft.amount,
+        categoryId: draft.categoryId,
+        note: draft.note || (isArabic ? `تسجيل صوتي: ${draft.categoryName}` : `Voice entry: ${draft.categoryName}`),
+        date: todayStr || new Date().toISOString().split('T')[0],
+        paymentMethod: draft.paymentMethod,
+      });
+    } finally {
+      expenseDraftRef.current = createSmartVoiceDraft();
+      expenseSaveGuardRef.current.reset();
+    }
+
+    appendConversationTurn(query, confirmationText, 'local_expense');
+    speakWithNaturalVoice(confirmationText, {
+      onDone: () => {
+        if (continuousModeRef.current && visibleRef.current && nativeMicReady) {
+          clearAutoListenTimer();
+          autoListenTimerRef.current = setTimeout(() => {
+            if (continuousModeRef.current && visibleRef.current && typeof startMicRef.current === 'function') {
+              startMicRef.current();
+            }
+          }, 500);
+        }
+      },
+    });
+  };
+
   const handleAskQuestion = async (textToAsk) => {
     const query = (textToAsk !== undefined ? textToAsk : userQuery || '').trim();
     if (!query) return;
 
     clearAutoListenTimer();
     setUserQuery('');
+
+    // If we are mid-way through recording a voice expense, OR the speech begins with a value/amount/number,
+    // treat it as recording a new expense rather than a query.
+    if (expenseDraftRef.current?.awaitingSlot || startsWithAmountOrNumber(query)) {
+      await handleVoiceExpenseTurn(query);
+      return;
+    }
+
     const usingGemini = Boolean(geminiApiKeyRef.current.trim()) && geminiEnabledRef.current;
     if (usingGemini) {
       setIsThinking(true);
@@ -963,15 +1074,17 @@ export const VoiceQueryModal = ({ visible, onClose, onOpenAddExpense }) => {
                             marginTop: 5,
                           }}
                         >
-                          {lastAnswerSource === 'gemini_rephrased'
-                            ? (isArabic ? '✨ صياغة Gemini المصرية + حساب محلي 100%' : '✨ Gemini Rephrased + 100% Local Math')
-                            : lastAnswerSource === 'gemini_chat'
-                              ? (isArabic ? '✨ رد Gemini المباشر بالعامية المصرية' : '✨ Gemini Direct Chat')
-                              : lastAnswerSource === 'gemini'
-                                ? '✨ Gemini'
-                                : lastAnswerSource === 'gemini+local'
-                                  ? '✨ Gemini + حساب محلي دقيق'
-                                  : (isArabic ? '⚡ محلي' : '⚡ Local')}
+                          {lastAnswerSource === 'local_expense'
+                            ? (isArabic ? '🧾 تسجيل مصروف جديد' : '🧾 New Expense Recording')
+                            : lastAnswerSource === 'gemini_rephrased'
+                              ? (isArabic ? '✨ صياغة Gemini المصرية + حساب محلي 100%' : '✨ Gemini Rephrased + 100% Local Math')
+                              : lastAnswerSource === 'gemini_chat'
+                                ? (isArabic ? '✨ رد Gemini المباشر بالعامية المصرية' : '✨ Gemini Direct Chat')
+                                : lastAnswerSource === 'gemini'
+                                  ? '✨ Gemini'
+                                  : lastAnswerSource === 'gemini+local'
+                                    ? '✨ Gemini + حساب محلي دقيق'
+                                    : (isArabic ? '⚡ محلي' : '⚡ Local')}
                         </Text>
                       )}
                     </View>
